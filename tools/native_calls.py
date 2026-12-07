@@ -1,47 +1,69 @@
 #!/usr/bin/env python3
-"""native_calls.py <game.dll> asm=<objdump listing> [--all]: Game.dll's JASS natives that are a chain of
-calls (an argument's handle to its object, a method on it ...), as
-src/game/native_calls_sites.rs: (address, pop, ops). Decoded from the
-DLL's code (registers by their number: EAX 0, ECX 1, EDX 2, EBX 3, ESI 6,
-EDI 7; the stack's depth followed for `[esp+k]`):
+"""native_calls.py <game.dll> asm=<objdump listing> [storm=<Storm.dll>
+stormasm=<its listing>] [--all]: Game.dll's
+functions of x86 the decoder knows, as ops for `src/game/native_calls.rs`
+to run: the JASS natives (src/game/native_calls_sites.rs; the argument
+count from the registration's signature) and, with --all, every other
+function (src/game/call_chains_sites.rs; its stack words as far as
+`[esp+k]` reaches, a tail call's as many as T pops, a cdecl T's 8).
 
-  mov r, [esp+k]          Arg(r, i)        the native's argument i
-  mov r, imm / xor r, r   Imm(r, c)
-  mov r, [g]              Global(r, g)
-  mov r, [s+o]            Field(r, s, o)
-  mov r, s                Move(r, s)
-  lea r, [s+o] / add r,o  Lea(r, s, o)
-  push r / push imm       Push(r) / PushImm(c)
-  call T                  Call(T, n, pop)  n of the pushed its arguments,
-                                           pop: 4n, or 0 when `add esp` after
-                                           (T's every `ret` pops that)
-  test eax, eax; je ret   ZeroOut          (a ret right there: EAX 0)
-  test eax, eax; jne on; [xor eax, eax;] ret; on:   ZeroOut too
-  jmp T                   Tail(T, pop)     the native's own arguments too;
-                                           pop T's (its every `ret`'s, from
-                                           the listing): the native's too
-  jmp r                   TailReg(r)
-  call r                  CallReg(r, n, pop)
-  push ebx/esi/edi        (not yet written: kept, popped before each ret)
-  pop ...; jmp T          Restore, Tail    (EBX, ESI, EDI the caller's again)
-  ret                     Ret
+Each site: (address, its stack words, the bytes it pops, the ops). The
+function's instructions are followed from its start over its branches
+(within its size), each one's state (the stack's depth, the pushes not
+yet a call's, the locals' bytes, the kept registers, the cookie) the same
+however it's reached, a register read only where every way there wrote
+it; the ops in address order, a jump an op's index. Registers by number:
+EAX 0, ECX 1, EDX 2, EBX 3, ESI 6, EDI 7. An operand (kind, x, y): 0
+register x, 1 the constant x, 2 the dword at register x + y, 3 the byte
+there, 4 the local at y, 5 the argument y, 6 the dword at x (a global).
 
-The pushes all a call's (its pops or the caller's `add esp`); natives are
-cdecl (`ret`); the native's argument count from its registration's
-signature.
+  mov r, [esp+k]          Arg(r, i) / LoadLocal(r, o)
+  lea r, [esp+k]          Local(r, o)
+  mov [esp+k], r / imm    StoreLocal(o, r) / StoreLocalImm(o, c)
+  mov r, imm; xor r, r    Imm(r, c)
+  mov r, [g] / [g], r     Global(r, g) / StoreGlobal(g, r)
+  mov r, [s+o]            Field(r, s, o); movzx byte/word: FieldB/FieldW
+  mov [s+o], r / imm      StoreField(s, o, r) / StoreFieldImm(s, o, c);
+                          bytes: StoreByte(s, o, r) / StoreByteImm(s, o, c)
+  mov r, s; lea r, [s+o]  Move(r, s); Lea(r, s, o)
+  add/or/and/sub/xor r, operand; shl/shr/sar r, c; inc/dec/neg/not r
+                          Alu(kind, r, operand)  (kinds: x86's /digit,
+                          shl 10, shr 11, sar 12, inc 13, dec 14, neg 15,
+                          not 16)
+  add/or/and/sub/xor/inc/dec [s+o], c   AluMem(kind, s, o, c)
+  cmp a, b; test a, b     Cmp(a, b) / Test(a, b); bytes CmpB / TestB
+  setcc r8; jcc; jmp      SetCC(r, cc) / Jcc(cc, op) / Jmp(op)
+  push r / imm / operand  Push(r) / PushImm(c) / PushVal(operand)
+  call T / r / [s+o]      Call(T, n, pop) / CallReg(r, n, pop) /
+                          CallMem(s, o, n, pop)
+  jmp T / r               Tail(T, pop) / TailReg(r)
+  sub esp, n              Frame(n)  (first; with an SEH record's 12 bytes)
+  pop r (kept)            RestoreReg(r)
+  ret / ret n             Ret / RetN(n)
 
---all: every other function of these (src/game/call_chains_sites.rs),
-`ret n` too (RetN); its stack words: as many as its `[esp+k]` reach, a
-tail call's as many as T pops (a cdecl T's: 8 copied); `jmp r` left out
-(what it pops not known). Not replaced by other families, contract clean but for its
-tail jumps (they're ours: `contract.rs`'s TAILS)."""
+A call takes the pushes its callee pops (every `ret` of it the same;
+none: the functions its tail jumps go to), or an `add esp` right after
+says it pops none; the pushes under them a later call's, all taken by an
+exit. A method's (`call r`, `call [s+o]`) all the pushes, or an `add esp`
+after. Flags: `cmp` (and `sub`) every condition but parity and overflow,
+the rest zero and sign; a branch's on flags it knows only.
+
+An SEH frame (`push -1; push handler; mov eax, fs:[0]; push eax` then
+`sub esp, n`; `mov fs:[0]` of its record, put back at the end) and the
+/GS cookie (`xor r, esp` of `__security_cookie`, pushed or kept in a
+local, checked by `__security_check_cookie` at the end): no ops, their
+words locals: wc3-run delivers no exception (RaiseException stops the
+process, a fault is its crash report), so nothing reads them.
+
+Only functions whose contract is clean (inventory's contract column
+empty or EXIT: their tail jumps are ours, `contract.rs`'s TAILS)."""
 import bisect, os, re, struct, sys
 d = open(sys.argv[1], 'rb').read()
 pe = struct.unpack_from('<I', d, 0x3c)[0]
-n = struct.unpack_from('<H', d, pe + 6)[0]
+nsec = struct.unpack_from('<H', d, pe + 6)[0]
 opt = struct.unpack_from('<H', d, pe + 20)[0]
 base = struct.unpack_from('<I', d, pe + 52)[0]
-secs = [struct.unpack_from('<IIII', d, pe + 24 + opt + 40 * i + 8) for i in range(n)]
+secs = [struct.unpack_from('<IIII', d, pe + 24 + opt + 40 * i + 8) for i in range(nsec)]
 
 
 def code(at, k):
@@ -86,203 +108,11 @@ class No(Exception):
     pass
 
 
-REGS = {0: 'eax', 1: 'ecx', 2: 'edx', 3: 'ebx', 6: 'esi', 7: 'edi'}
+REGS = {0, 1, 2, 3, 5, 6, 7}
 
-
-def parse(at, nargs):
-    ops, k = parse_ops(at, nargs)
-    # The methods called: one stand-in in the check, so all of one pop and
-    # count.
-    if len({(o[2], o[3]) for o in ops if o[0] == 'CallReg'} | {(0, nargs) for o in ops if o[0] == 'TailReg'}) > 1:
-        raise No
-    return ops, k
-
-
-def parse_ops(at, nargs):
-    b = code(at, 200)
-    k, depth, pushed, ops, saved = 0, 0, 0, [], []
-    # What each register holds is known (EAX unknown at the start: a
-    # handler isn't given it; ECX after a call the callee's). EBX, ESI, EDI
-    # the caller's until written (a push of one then a save).
-    known = {1, 2, 3, 6, 7}
-    written = set()
-
-    def need(r):
-        if r not in known:
-            raise No
-    # A push esi/edi kept (popped before each ret): depth only.
-    while k < 190:
-        o = b[k]
-        m = b[k + 1]
-        if o == 0x8B and m >> 6 == 1 and m & 7 == 4 and b[k + 2] == 0x24 and (m >> 3) & 7 in REGS:
-            off = b[k + 3] - 4 - 4 * depth
-            if off < 0 or off % 4 or off // 4 >= nargs:
-                raise No
-            ops.append(('Arg', (m >> 3) & 7, off // 4))
-            known.add((m >> 3) & 7)
-            written.add((m >> 3) & 7)
-            k += 4
-        elif 0xB8 <= o <= 0xBF and o - 0xB8 in REGS:
-            ops.append(('Imm', o - 0xB8, struct.unpack_from('<I', b, k + 1)[0]))
-            known.add(o - 0xB8)
-            written.add(o - 0xB8)
-            k += 5
-        elif o == 0x33 and m >> 6 == 3 and m & 7 == (m >> 3) & 7 and m & 7 in REGS:
-            ops.append(('Imm', m & 7, 0))
-            known.add(m & 7)
-            written.add(m & 7)
-            k += 2
-        elif o == 0xA1:
-            ops.append(('Global', 0, struct.unpack_from('<I', b, k + 1)[0]))
-            known.add(0)
-            k += 5
-        elif o == 0x8B and m >> 6 == 0 and m & 7 == 5 and (m >> 3) & 7 in REGS:
-            ops.append(('Global', (m >> 3) & 7, struct.unpack_from('<I', b, k + 2)[0]))
-            known.add((m >> 3) & 7)
-            written.add((m >> 3) & 7)
-            k += 6
-        elif o in (0x53, 0x56, 0x57) and o - 0x50 not in written and not pushed:
-            # A callee-saved register kept: popped before each ret.
-            saved.append(o)
-            depth += 1
-            k += 1
-        elif o == 0x8B and m >> 6 == 3 and (m >> 3) & 7 in REGS and m & 7 in REGS:
-            need(m & 7)
-            ops.append(('Move', (m >> 3) & 7, m & 7))
-            known.add((m >> 3) & 7)
-            written.add((m >> 3) & 7)
-            k += 2
-        elif o in (0x8B, 0x8D) and m >> 6 in (0, 1, 2) and (m >> 3) & 7 in REGS and m & 7 in REGS:
-            if m >> 6 == 0:
-                off, ln = 0, 2
-            elif m >> 6 == 1:
-                off, ln = struct.unpack_from('<b', b, k + 2)[0] & 0xFFFFFFFF, 3
-            else:
-                off, ln = struct.unpack_from('<I', b, k + 2)[0], 6
-            need(m & 7)
-            # Within 0x7000 either way (the check's object).
-            if 0x7000 <= off <= 0xFFFF9000:
-                raise No
-            ops.append(('Field' if o == 0x8B else 'Lea', (m >> 3) & 7, m & 7, off))
-            known.add((m >> 3) & 7)
-            written.add((m >> 3) & 7)
-            k += ln
-        elif o == 0x83 and m >> 3 == 0x18 and m & 7 in REGS:  # add r, imm8
-            need(m & 7)
-            ops.append(('Lea', m & 7, m & 7, struct.unpack_from('<b', b, k + 2)[0] & 0xFFFFFFFF))
-            written.add(m & 7)
-            k += 3
-        elif o - 0x50 in REGS and 0x50 <= o <= 0x57:
-            need(o - 0x50)
-            ops.append(('Push', o - 0x50))
-            depth += 1
-            pushed += 1
-            k += 1
-        elif o == 0x6A:
-            ops.append(('PushImm', struct.unpack_from('<b', b, k + 1)[0] & 0xFFFFFFFF))
-            depth += 1
-            pushed += 1
-            k += 2
-        elif o == 0x68:
-            ops.append(('PushImm', struct.unpack_from('<I', b, k + 1)[0]))
-            depth += 1
-            pushed += 1
-            k += 5
-        elif o == 0xE8:
-            t = (at + k + 5 + struct.unpack_from('<i', b, k + 1)[0]) & 0xFFFFFFFF
-            k += 5
-            pop = 4 * pushed
-            # cdecl: add esp, 4n right after
-            if b[k:k + 2] == b'\x83\xC4':
-                if b[k + 2] != 4 * pushed:
-                    raise No
-                k += 3
-                pop = 0
-            # The pushes all T's: what it pops says so.
-            if pops(t) != pop:
-                raise No
-            ops.append(('Call', t, pushed, pop))
-            known.update((0, 2))
-            written.update((0, 1, 2))
-            depth -= pushed
-            pushed = 0
-        elif o == 0xFF and m >> 6 == 3 and (m >> 3) & 7 == 2 and m & 7 in REGS:
-            # call r: a method; pop as `call T`'s.
-            need(m & 7)
-            r = m & 7
-            k += 2
-            pop = 4 * pushed
-            if b[k:k + 2] == b'\x83\xC4':
-                if b[k + 2] != 4 * pushed:
-                    raise No
-                k += 3
-                pop = 0
-            ops.append(('CallReg', r, pushed, pop))
-            known.update((0, 2))
-            written.update((0, 1, 2))
-            depth -= pushed
-            pushed = 0
-        elif o == 0x85 and m == 0xC0 and b[k + 2] == 0x75 and 0 in known and not pushed:
-            # test eax, eax; jne on; [xor eax, eax;] ret; on: (the same)
-            on = k + 4 + struct.unpack_from('<b', b, k + 3)[0]
-            fall = k + 4
-            if b[fall:fall + 2] == b'\x33\xC0':
-                fall += 2
-            end = bytes(x + 8 for x in reversed(saved)) + b'\xC3'
-            if b[fall:fall + len(end)] != end or on < fall + len(end):
-                raise No
-            ops.append(('ZeroOut',))
-            k = on
-        elif o == 0x85 and m == 0xC0 and b[k + 2] == 0x74 and 0 in known:
-            to = k + 4 + struct.unpack_from('<b', b, k + 3)[0]
-            if b[to:to + len(saved) + 1] != bytes(x + 8 for x in reversed(saved)) + b'\xC3' or pushed:
-                raise No
-            ops.append(('ZeroOut',))
-            k += 4
-        elif saved and not pushed and b[k:k + len(saved) + 1] == bytes(x + 8 for x in reversed(saved)) + b'\xE9':
-            # The kept registers popped before a tail jump: the caller's
-            # again.
-            ops.append(('Restore',))
-            for x in saved:
-                written.discard(x - 0x50)
-            depth -= len(saved)
-            k += len(saved)
-            saved = []
-        elif o == 0xE9:
-            if pushed or saved:
-                raise No
-            t = (at + k + 5 + struct.unpack_from('<i', b, k + 1)[0]) & 0xFFFFFFFF
-            p = pops(t)
-            if p is None:
-                raise No
-            ops.append(('Tail', t, p))
-            return ops, k + 5
-        elif o == 0xFF and m >> 6 == 3 and (m >> 3) & 7 == 4 and m & 7 in REGS:
-            if pushed or saved:
-                raise No
-            need(m & 7)
-            ops.append(('TailReg', m & 7))
-            return ops, k + 2
-        elif ALL and b[k:k + len(saved) + 1] == bytes(x + 8 for x in reversed(saved)) + b'\xC2':
-            if pushed:
-                raise No
-            ops.append(('RetN', struct.unpack_from('<H', b, k + len(saved) + 1)[0]))
-            return ops, k + len(saved) + 3
-        elif b[k:k + len(saved) + 1] == bytes(x + 8 for x in reversed(saved)) + b'\xC3':
-            if pushed:
-                raise No
-            need(0)
-            ops.append(('Ret',))
-            return ops, k + len(saved) + 1
-        else:
-            raise No
-    raise No
-
-
-# Each function's `ret`s in the listing: its pop.
 asm = [a.split('=', 1)[1] for a in sys.argv[2:] if a.startswith('asm=')]
 if not asm:
-    sys.exit('native_calls.py <game.dll> asm=<objdump listing>')
+    sys.exit('native_calls.py <game.dll> asm=<objdump listing> [--all]')
 lines = {}
 order = []
 for l in open(asm[0]):
@@ -291,16 +121,116 @@ for l in open(asm[0]):
         a = int(m.group(1), 16)
         lines[a] = m.group(2)
         order.append(a)
-index = {a: i for i, a in enumerate(order)}
-
-
 ends = [a for a in order if lines[a].startswith(('ret', 'jmp'))]
+
+here = os.path.dirname(os.path.abspath(__file__))
+fn = {}
+for l in open(os.path.join(here, '..', 'inventory', 'game.dll', 'functions.tsv')):
+    if l.startswith('#'):
+        continue
+    r = l.rstrip('\n').split('\t')
+    fn[int(r[0], 16)] = r
+# The CRT's helpers moving their caller's ESP (`__alloca_probe` is
+# `_chkstk`; the SEH prolog/epilog): not a call ours can make.
+STACK = {a for a, r in fn.items() if r[14].startswith(('__alloca_probe', '__chkstk', '__SEH_prolog', '__SEH_epilog', '__EH_prolog'))}
+
+
+def u32(b, k):
+    return struct.unpack_from('<I', b, k)[0]
+
+
+def rva_off(d, secs, rva):
+    for vs, va, rs, raw in secs:
+        if va <= rva < va + max(vs, rs):
+            return raw + rva - va
+
+
+def pe_of(d):
+    pe = struct.unpack_from('<I', d, 0x3c)[0]
+    n = struct.unpack_from('<H', d, pe + 6)[0]
+    opt = struct.unpack_from('<H', d, pe + 20)[0]
+    base = struct.unpack_from('<I', d, pe + 52)[0]
+    secs = [struct.unpack_from('<IIII', d, pe + 24 + opt + 40 * i + 8) for i in range(n)]
+    dirs = [struct.unpack_from('<II', d, pe + 24 + 96 + 8 * i) for i in range(16)]
+    return base, secs, dirs
+
+
+# The imports: each IAT slot's (dll, name or '#ordinal'); the jump stubs
+# (`jmp [slot]`) to them.
+IMPORTS = {}
+_, _, dirs = pe_of(d)
+k = rva_off(d, secs, dirs[1][0])
+while k is not None:
+    ilt, _, _, name, iat = struct.unpack_from('<IIIII', d, k)
+    if name == 0:
+        break
+    dll = d[rva_off(d, secs, name):].split(b'\0')[0].decode().lower()
+    j = 0
+    while True:
+        e = struct.unpack_from('<I', d, rva_off(d, secs, ilt or iat) + 4 * j)[0]
+        if e == 0:
+            break
+        nm = '#%d' % (e & 0xFFFF) if e & 0x80000000 else d[rva_off(d, secs, e) + 2:].split(b'\0')[0].decode()
+        IMPORTS[base + iat + 4 * j] = (dll, nm)
+        j += 1
+    k += 20
+
+# What an import pops: Storm's by its export's code (its first `ret`),
+# MSVCR80's 0 (cdecl), the rest as wc3-run's src/win declares them
+# (`"Name" => stdcall(n`).
+STORM = {}
+_storm = [a.split('=', 1)[1] for a in sys.argv[2:] if a.startswith('storm=')]
+_stormasm = [a.split('=', 1)[1] for a in sys.argv[2:] if a.startswith('stormasm=')]
+if _storm and _stormasm:
+    sd = open(_storm[0], 'rb').read()
+    sbase, ssecs, sdirs = pe_of(sd)
+    k = rva_off(sd, ssecs, sdirs[0][0])
+    ordbase, nfun = struct.unpack_from('<II', sd, k + 16)
+    funcs = rva_off(sd, ssecs, struct.unpack_from('<I', sd, k + 28)[0])
+    sl = []
+    for l in open(_stormasm[0]):
+        m = re.match(r'^([0-9a-f]{8}):\s+(?:[0-9a-f]{2} )+\s*\t(.*)', l)
+        if m:
+            sl.append((int(m.group(1), 16), m.group(2)))
+    saddr = [a for a, _ in sl]
+    for i in range(nfun):
+        rva = struct.unpack_from('<I', sd, funcs + 4 * i)[0]
+        if not rva:
+            continue
+        j = bisect.bisect_left(saddr, sbase + rva)
+        for a, x in sl[j:j + 4000]:
+            if x.startswith('int3'):
+                break
+            if x.startswith('ret'):
+                m = re.search(r'\$0x([0-9a-f]+)', x)
+                STORM[ordbase + i] = int(m.group(1), 16) if m else 0
+                break
+WIN = {}
+for f in os.listdir(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'src', 'win')):
+    if f.endswith('.rs'):
+        for m in re.finditer(r'"([A-Za-z_0-9]+)" => stdcall\((\d+)', open(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'src', 'win', f)).read()):
+            WIN[m.group(1)] = 4 * int(m.group(2))
+
+
+def import_pops(slot):
+    dll, nm = IMPORTS.get(slot, ('', ''))
+    if dll == 'storm.dll' and nm.startswith('#'):
+        return STORM.get(int(nm[1:]))
+    if dll == 'msvcr80.dll':
+        return 0
+    return WIN.get(nm)
 
 
 def pops(t, depth=0):
     """What T pops: its every `ret`'s (within its size), the same; with
     none, the functions its `jmp`s out of it go to (all the same); None
-    if they differ, a `jmp r`, or none at all."""
+    if they differ, a `jmp r`, or none at all. An import's jump stub:
+    the import's."""
+    if t in STACK:
+        return None
+    c = code(t, 6)
+    if c and c[:2] == b'\xFF\x25':
+        return import_pops(u32(c, 2))
     r = fn.get(t)
     if r is None or depth > 8:
         return None
@@ -325,70 +255,850 @@ def pops(t, depth=0):
     return found.pop() if len(found) == 1 else None
 
 
-here = os.path.dirname(os.path.abspath(__file__))
-fn = {}
-for l in open(os.path.join(here, '..', 'inventory', 'game.dll', 'functions.tsv')):
-    if l.startswith('#'):
-        continue
-    r = l.rstrip('\n').split('\t')
-    fn[int(r[0], 16)] = r
+# __security_check_cookie: `cmp ecx, [__security_cookie]; jne ...; rep
+# ret`, found by its code.
+COOKIE_CHECK = None
+for i, a in enumerate(order):
+    x = lines[a].split('#')[0].strip()
+    if a in fn and re.match(r'cmpl\s+0x6f[0-9a-f]{6}, %ecx$', x) and i + 2 < len(order) and lines[order[i + 1]].startswith('jne') and 'ret' in lines[order[i + 2]]:
+        COOKIE_CHECK = a
+        break
+
+# The conditions a flag state allows (x86's cc numbers): after `cmp`,
+# `sub`, `add` and the logic ops (`and`, `or`, `xor`, `test`: carry and
+# overflow 0) all but parity; after `inc`, `dec`, `neg`, shifts zero and
+# sign.
+ALL_CCS = set(range(16)) - {10, 11}
+CCS = {'cmp': ALL_CCS, 'add': ALL_CCS, 'logic': ALL_CCS, 'zs': {4, 5, 8, 9}}
+
+
+def alu_flags(kind):
+    return {0: 'add', 5: 'cmp', 1: 'logic', 4: 'logic', 6: 'logic'}.get(kind, 'zs')
+
+
+def s8(b, k):
+    return struct.unpack_from('<b', b, k)[0]
+
+
+def u32(b, k):
+    return struct.unpack_from('<I', b, k)[0]
+
+
+def s32(b, k):
+    return struct.unpack_from('<i', b, k)[0]
+
+
+class St:
+    """The state at an instruction (cookie: 1 made, 2 pushed)."""
+    __slots__ = ('depth', 'pushed', 'frame', 'saved', 'cookie', 'known', 'written', 'flags')
+
+    def __init__(self):
+        self.depth, self.pushed, self.frame, self.saved, self.cookie = 0, 0, 0, (), 0
+        self.known = frozenset({0, 1, 2, 3, 6, 7})
+        self.written = frozenset()
+        self.flags = None
+
+    def copy(self):
+        s = St()
+        for a in St.__slots__:
+            setattr(s, a, getattr(self, a))
+        return s
+
+    def shape(self):
+        return (self.depth, self.pushed, self.frame, self.saved, self.cookie)
+
+
+def decode(at, nargs, size):
+    b = code(at, size + 16)
+    states = {0: St()}
+    instrs = {}
+    work = [0]
+    exits = set()
+    while work:
+        k = work.pop()
+        st = states[k].copy()
+        ops, nxt, ln, ex = step(at, b, k, st, nargs, size)
+        instrs[k] = (ops, [k2 for k2, _ in nxt], ln)
+        if ex is not None:
+            exits.add(ex)
+        for k2, s2 in nxt:
+            if not 0 <= k2 < size:
+                raise No('runs past its end')
+            old = states.get(k2)
+            if old is None:
+                states[k2] = s2
+                work.append(k2)
+                continue
+            if old.shape() != s2.shape():
+                raise No('the stack differs where ways meet')
+            known = old.known & s2.known
+            flags = old.flags if old.flags == s2.flags else None
+            written = old.written | s2.written
+            if known != old.known or flags != old.flags or written != old.written:
+                old.known, old.flags, old.written = known, flags, written
+                work.append(k2)
+    if len(exits) != 1:
+        raise No('exits pop differently')
+    keys = sorted(instrs)
+    for i in range(len(keys) - 1):
+        if keys[i] + instrs[keys[i]][2] > keys[i + 1]:
+            raise No  # a jump into an instruction
+    # Address order; a jump's target an op's index; one Frame (the most)
+    # first.
+    frame = max([o[1] for k in keys for o in instrs[k][0] if o[0] == 'Frame'] + [0])
+    out = [('Frame', frame)] if frame else []
+    label = {}
+    for i, k in enumerate(keys):
+        label[k] = len(out)
+        ops, nxt, ln = instrs[k]
+        out.extend(o for o in ops if o[0] != 'Frame')
+        jumps = any(o[0] == 'Jmp' for o in ops)
+        ft = k + ln if k + ln in nxt and not jumps else None
+        if ft is not None and (i + 1 >= len(keys) or keys[i + 1] != ft):
+            out.append(('Jmp', ('label', ft)))
+    res = [tuple(label[x[1]] if isinstance(x, tuple) else x for x in o) for o in out]
+    return res, exits.pop()
+
+
+KEEP = 0x100
+PUSH_LOCAL = False
+
+
+NOARGS = {}
+
+
+def noargs(t):
+    """T reads no stack word of its caller's (its ops say: decoded, none
+    read, none popped); None of a function not decoded."""
+    global PUSH_LOCAL
+    if t not in NOARGS:
+        NOARGS[t] = False  # while it's decoded: a recursion's not known
+        keep = PUSH_LOCAL
+        try:
+            ops, pop = site(t, 16)
+            NOARGS[t] = words(ops, pop) == 0
+        except (No, IndexError, struct.error, KeyError, TypeError):
+            pass
+        finally:
+            PUSH_LOCAL = keep
+    return NOARGS[t]
+
+
+def under(st, p, t=None):
+    """A call given no pushes (or a method its pushes, p None) right over
+    the locals (no kept register between): its arguments may be them (`push
+    ecx; call f; pop ecx`, `mov [esp], eax; call f`): what it reads there
+    not known, unless T is decoded and reads none."""
+    if t is not None and noargs(t):
+        return
+    if (p == 0 or p is None) and not st.pushed and st.frame and 4 * st.depth == st.frame and not st.saved and not st.cookie:
+        raise No('a call over the locals')
+
+
+def take(st, p, b, j, t=None):
+    """A call (b[j] the instruction after it) of a callee popping p:
+    its pushes (n), the bytes it pops, the length of an `add esp` after
+    it taken with it. Stdcall: the p / 4 pushed last. Cdecl (p 0) with an
+    `add esp, 4m` after: the m pushed last. Cdecl without (the compiler
+    pops them with a later call's, `push a; call f; push b; call g; add
+    esp, 8`: f's may be none, a g's): every push passed and all left
+    (n | KEEP), as on the original's stack; the later call takes them.
+    A callee given more than it reads doesn't see the rest; one reading
+    its own (cdecl, then not the later's) sees them as the original's.
+    """
+    if p is None or p % 4:
+        raise No('call pops')
+    under(st, p, t)
+    if b[j:j + 2] == b'\x83\xC4':
+        if p != 0 or b[j + 2] % 4:
+            raise No
+        m = b[j + 2] // 4
+        if m > st.pushed:
+            raise No('add esp after a call: not its pushes')
+        st.depth -= m
+        st.pushed -= m
+        return m, 0, 3
+    if p:
+        if p // 4 > st.pushed:
+            raise No('call pops more than pushed')
+        st.depth -= p // 4
+        st.pushed -= p // 4
+        return p // 4, p, 0
+    if st.pushed >= KEEP:
+        raise No
+    return st.pushed | (KEEP if st.pushed else 0), 0, 0
+
+
+def step(at, b, k, st, nargs, size):
+    """One instruction at k: (ops, [(next k, state)], its length, an
+    exit's ('pop', bytes) or None)."""
+    o = b[k]
+    m = b[k + 1]
+    ops = []
+
+    def need(r):
+        if r not in st.known:
+            raise No
+
+    def wrote(r):
+        st.known = st.known | {r}
+        st.written = st.written | {r}
+
+    def go(ln, flags='keep'):
+        if flags != 'keep':
+            st.flags = flags
+        return ops, [(k + ln, st)], ln, None
+
+    def esp_at(j):
+        """[esp+d] at ModRM b[j]: ((4 local / 5 argument, y), its length
+        with SIB and displacement); None if not [esp+d]."""
+        mm = b[j]
+        if mm & 7 != 4 or mm >> 6 == 3 or b[j + 1] != 0x24:
+            return None
+        if mm >> 6 == 0:
+            dd, ln = 0, 2
+        elif mm >> 6 == 1:
+            dd, ln = s8(b, j + 2), 3
+        else:
+            dd, ln = s32(b, j + 2), 6
+        rel = dd - 4 * st.depth
+        if rel >= 4 and rel % 4 == 0 and (rel - 4) // 4 < nargs:
+            return (5, (rel - 4) // 4), ln
+        if -st.frame <= rel < 0 and rel % 4 == 0:
+            return (4, rel + st.frame), ln
+        raise No
+
+    def mem_at(j):
+        """The memory at ModRM b[j]: ((kind, x, y), its length); kinds 2
+        ([r+d]), 4/5 ([esp+d]), 6 ([g]). A scaled index: its address's
+        register part into register 4 first (Scaled), then [4+d]."""
+        mm = b[j]
+        md, rm = mm >> 6, mm & 7
+        if md == 3:
+            raise No
+        if rm == 4:
+            e = esp_at(j)
+            if e is not None:
+                (kind, y), ln = e
+                return (kind, 0, y), ln
+            sib = b[j + 1]
+            sc, ix, bs = sib >> 6, (sib >> 3) & 7, sib & 7
+            if bs == 4:
+                raise No('[esp+r*s]')
+            if md == 0 and bs == 5:
+                bs, dd, ln = 8, u32(b, j + 2), 6
+            elif md == 0:
+                dd, ln = 0, 2
+            elif md == 1:
+                dd, ln = s8(b, j + 2) & 0xFFFFFFFF, 3
+            else:
+                dd, ln = u32(b, j + 2), 6
+            if ix == 4:
+                ix = 8
+            for x in (bs, ix):
+                if x != 8:
+                    if x not in REGS:
+                        raise No
+                    need(x)
+            ops.append(('Scaled', 4, bs, ix, sc))
+            return (2, 4, dd), ln
+        if md == 0 and rm == 5:
+            return (6, u32(b, j + 1), 0), 5
+        if rm not in REGS:
+            raise No
+        need(rm)
+        if md == 0:
+            return (2, rm, 0), 1
+        if md == 1:
+            return (2, rm, s8(b, j + 1) & 0xFFFFFFFF), 2
+        return (2, rm, u32(b, j + 1)), 5
+
+    def operand(j, byte=False):
+        """ModRM's r/m as an operand: (operand, its length)."""
+        mm = b[j]
+        if mm >> 6 == 3:
+            if mm & 7 not in REGS or byte:
+                raise No
+            need(mm & 7)
+            return (0, mm & 7, 0), 1
+        (kind, x, y), ln = mem_at(j)
+        if byte:
+            if kind != 2:
+                raise No
+            kind = 3
+        return (kind, x, y), ln
+
+    # SEH prologue: push -1; push handler; mov eax, fs:[0]; push eax.
+    if k == 0 and b[0:2] == b'\x6A\xFF' and b[2] == 0x68 and b[7:13] == b'\x64\xA1\x00\x00\x00\x00' and b[13] == 0x50:
+        st.frame, st.depth = 12, 3
+        st.known = st.known - {0}
+        ops.append(('Frame', 12))
+        return go(14, None)
+    # sub esp, n: the locals (first, or after the SEH record).
+    if o in (0x81, 0x83) and m == 0xEC and (k == 0 or (k == 14 and st.frame == 12 and st.depth == 3)):
+        v, ln = (b[k + 2], 3) if o == 0x83 else (u32(b, k + 2), 6)
+        if v % 4 or not 0 < v <= 0x800:
+            raise No
+        st.frame += v
+        st.depth += v // 4
+        ops.append(('Frame', st.frame))
+        return go(ln, None)
+    # push eax/ecx/edx first (or after the SEH record): the locals' one
+    # word (the compiler's `sub esp, 4`), r its first value. Once: a
+    # second's would move the first's offset.
+    if PUSH_LOCAL and 0x50 <= o <= 0x52 and st.frame in (0, 12) and st.frame == 4 * st.depth and not st.saved and not st.cookie and (k == 0 or (k == 14 and st.frame == 12)):
+        need(o - 0x50)
+        st.frame += 4
+        st.depth += 1
+        ops.append(('Frame', st.frame))
+        ops.append(('StoreLocal', 0, o - 0x50))
+        return go(1)
+    # push ebx/ebp/esi/edi not yet written: kept.
+    if o in (0x53, 0x55, 0x56, 0x57) and (o - 0x50) not in st.written and not st.pushed and not st.cookie:
+        st.saved = st.saved + (o - 0x50,)
+        st.depth += 1
+        return go(1)
+    # The cookie: xor r, esp (its value not ours), then pushed or kept.
+    if o == 0x33 and m in (0xC4, 0xCC, 0xD4) and not st.cookie:
+        r = (m >> 3) & 7
+        st.known = st.known - {r}
+        st.written = st.written | {r}
+        st.cookie = 1
+        return go(2, None)
+    if st.cookie == 1 and 0x50 <= o <= 0x57 and not st.pushed:
+        st.cookie = 2
+        st.depth += 1
+        return go(1)
+    if st.cookie == 1 and o == 0x89 and esp_at(k + 1) and esp_at(k + 1)[0][0] == 4:
+        st.cookie = 0
+        return go(1 + esp_at(k + 1)[1])
+    # mov fs:[0], r / mov r, fs:[0]: the SEH record linked, unlinked.
+    if o == 0x64 and m == 0xA3 and u32(b, k + 2) == 0:
+        return go(6)
+    if o == 0x64 and m == 0x89 and b[k + 2] in (0x0D, 0x15, 0x05) and u32(b, k + 3) == 0:
+        return go(7)
+    if o == 0x64 and m == 0xA1 and u32(b, k + 2) == 0:
+        st.known = st.known - {0}
+        return go(6)
+    # call __security_check_cookie (after `xor ecx, esp`): nothing.
+    if o == 0xE8 and COOKIE_CHECK and (at + k + 5 + s32(b, k + 1)) & 0xFFFFFFFF == COOKIE_CHECK:
+        if st.cookie != 1:
+            raise No
+        st.cookie = 0
+        return go(5, None)
+    # mov r, r/m
+    if o == 0x8B and (m >> 3) & 7 in REGS:
+        r = (m >> 3) & 7
+        if m >> 6 == 3:
+            if m & 7 not in REGS:
+                raise No
+            need(m & 7)
+            ops.append(('Move', r, m & 7))
+            wrote(r)
+            return go(2)
+        (kind, x, y), ln = mem_at(k + 1)
+        ops.append({5: ('Arg', r, y), 4: ('LoadLocal', r, y), 6: ('Global', r, x), 2: ('Field', r, x, y)}[kind])
+        wrote(r)
+        return go(1 + ln)
+    if o == 0xA1:
+        ops.append(('Global', 0, u32(b, k + 1)))
+        wrote(0)
+        return go(5)
+    if o == 0xA3:
+        need(0)
+        ops.append(('StoreGlobal', u32(b, k + 1), 0))
+        return go(5)
+    # movzx r, byte/word [s+o]
+    if o == 0x0F and m in (0xB6, 0xB7) and (b[k + 2] >> 3) & 7 in REGS and b[k + 2] >> 6 != 3:
+        r = (b[k + 2] >> 3) & 7
+        (kind, x, y), ln = mem_at(k + 2)
+        if kind != 2:
+            raise No
+        ops.append(('FieldB' if m == 0xB6 else 'FieldW', r, x, y))
+        wrote(r)
+        return go(2 + ln)
+    # lea r, [..]
+    if o == 0x8D and (m >> 3) & 7 in REGS and m >> 6 != 3:
+        r = (m >> 3) & 7
+        (kind, x, y), ln = mem_at(k + 1)
+        if kind == 4:
+            ops.append(('Local', r, y))
+        elif kind == 2:
+            ops.append(('Lea', r, x, y))
+        elif kind == 5:
+            ops.append(('ArgAddr', r, y))
+        else:
+            ops.append(('Imm', r, x))
+        wrote(r)
+        return go(1 + ln)
+    # mov r/m, r
+    if o in (0x89, 0x88) and (m >> 3) & 7 in REGS:
+        r = (m >> 3) & 7
+        need(r)
+        if m >> 6 == 3:
+            if o == 0x88 or m & 7 not in REGS:
+                raise No
+            ops.append(('Move', m & 7, r))
+            wrote(m & 7)
+            return go(2)
+        (kind, x, y), ln = mem_at(k + 1)
+        if o == 0x88 and (kind != 2 or r not in (0, 1, 2, 3)):
+            raise No
+        if kind == 4:
+            ops.append(('StoreLocal', y, r))
+        elif kind == 5:
+            ops.append(('StoreArg', y, r))
+        elif kind == 6:
+            ops.append(('StoreGlobal', x, r))
+        else:
+            ops.append(('StoreByte' if o == 0x88 else 'StoreField', x, y, r))
+        return go(1 + ln)
+    # mov r/m, imm
+    if o in (0xC7, 0xC6) and (m >> 3) & 7 == 0 and m >> 6 != 3:
+        (kind, x, y), ln = mem_at(k + 1)
+        if o == 0xC6:
+            if kind != 2:
+                raise No
+            ops.append(('StoreByteImm', x, y, b[k + 1 + ln]))
+            return go(2 + ln)
+        v = u32(b, k + 1 + ln)
+        if kind == 4:
+            ops.append(('StoreLocalImm', y, v))
+        elif kind == 5:
+            ops.append(('StoreArgImm', y, v))
+        elif kind == 2:
+            ops.append(('StoreFieldImm', x, y, v))
+        else:
+            raise No
+        return go(5 + ln)
+    # mov r, imm
+    if 0xB8 <= o <= 0xBF and o - 0xB8 in REGS:
+        ops.append(('Imm', o - 0xB8, u32(b, k + 1)))
+        wrote(o - 0xB8)
+        return go(5)
+    # xor r, r: 0 (flags: zero)
+    if o in (0x33, 0x31) and m >> 6 == 3 and m & 7 == (m >> 3) & 7 and m & 7 in REGS:
+        ops.append(('Imm', m & 7, 0))
+        ops.append(('Test', 0, m & 7, 0, 0, m & 7, 0))
+        wrote(m & 7)
+        return go(2, 'logic')
+    # ALU r, r/m (03 add, 0B or, 23 and, 2B sub, 33 xor) and r/m, r (01, 09, 21, 29, 31)
+    alu = {0x01: 0, 0x03: 0, 0x09: 1, 0x0B: 1, 0x21: 4, 0x23: 4, 0x29: 5, 0x2B: 5, 0x31: 6, 0x33: 6}
+    if o in alu and (m >> 3) & 7 in REGS:
+        kind = alu[o]
+        r = (m >> 3) & 7
+        need(r)
+        if o & 2:
+            src, ln = operand(k + 1)
+            ops.append(('Alu', kind, r) + src)
+            wrote(r)
+        elif m >> 6 != 3:
+            dst, ln = mem_at(k + 1)
+            if dst[0] != 2:
+                raise No
+            ops.append(('AluMemReg', kind, dst[1], dst[2], r))
+        else:
+            if m & 7 not in REGS:
+                raise No
+            need(m & 7)
+            ops.append(('Alu', kind, m & 7, 0, r, 0))
+            wrote(m & 7)
+            ln = 1
+        return go(1 + ln, alu_flags(kind))
+    # ALU/cmp r/m, imm (81 imm32, 83 imm8, 80 byte: cmp only)
+    if o in (0x81, 0x83, 0x80) and (m >> 3) & 7 in (0, 1, 4, 5, 6, 7):
+        sub = (m >> 3) & 7
+        if o == 0x80 and (m >> 6 == 3 or sub != 7):
+            raise No
+        if m >> 6 == 3:
+            r = m & 7
+            if r == 4:
+                # add esp, n: the locals gone (all else popped).
+                if sub == 0 and st.frame and not st.pushed and not st.saved and not st.cookie:
+                    v = b[k + 2] if o == 0x83 else u32(b, k + 2)
+                    if v != st.frame:
+                        raise No
+                    st.depth -= st.frame // 4
+                    st.frame = 0
+                    return go(3 if o == 0x83 else 6, None)
+                raise No
+            if r not in REGS:
+                raise No
+            need(r)
+            v, ln = (s8(b, k + 2) & 0xFFFFFFFF, 3) if o == 0x83 else (u32(b, k + 2), 6)
+            if sub == 7:
+                ops.append(('Cmp', 0, r, 0, 1, v, 0))
+                return go(ln, 'cmp')
+            ops.append(('Alu', sub, r, 1, v, 0))
+            wrote(r)
+            return go(ln, alu_flags(sub))
+        dst, ln = mem_at(k + 1)
+        if o == 0x80:
+            if dst[0] != 2:
+                raise No
+            dst = (3,) + dst[1:]
+            v, il = b[k + 1 + ln], 1
+        elif o == 0x83:
+            v, il = s8(b, k + 1 + ln) & 0xFFFFFFFF, 1
+        else:
+            v, il = u32(b, k + 1 + ln), 4
+        if sub == 7:
+            ops.append(('CmpB' if o == 0x80 else 'Cmp',) + dst + (1, v, 0))
+            return go(1 + ln + il, 'cmp')
+        if dst[0] != 2:
+            raise No
+        ops.append(('AluMem', sub, dst[1], dst[2], v))
+        return go(1 + ln + il, alu_flags(sub))
+    # cmp r, r/m (3B) / r/m, r (39)
+    if o in (0x3B, 0x39) and (m >> 3) & 7 in REGS:
+        r = (m >> 3) & 7
+        need(r)
+        src, ln = operand(k + 1)
+        ops.append(('Cmp', 0, r, 0) + src if o == 0x3B else ('Cmp',) + src + (0, r, 0))
+        return go(1 + ln, 'cmp')
+    if o == 0x3D:
+        need(0)
+        ops.append(('Cmp', 0, 0, 0, 1, u32(b, k + 1), 0))
+        return go(5, 'cmp')
+    # test r/m, r (85); test r8, r8 (84, the same register); test r/m, imm (F7 /0, F6 /0 byte); test eax/al, imm (A9, A8)
+    if o == 0x85 and (m >> 3) & 7 in REGS:
+        r = (m >> 3) & 7
+        need(r)
+        src, ln = operand(k + 1)
+        ops.append(('Test',) + src + (0, r, 0))
+        return go(1 + ln, 'logic')
+    if o == 0x84 and m >> 6 == 3 and m & 7 == (m >> 3) & 7 and m & 7 in (0, 1, 2, 3):
+        need(m & 7)
+        ops.append(('TestB', 0, m & 7, 0, 1, 0xFF, 0))
+        return go(2, 'logic')
+    if o in (0xF7, 0xF6) and (m >> 3) & 7 == 0:
+        if m >> 6 == 3:
+            if m & 7 not in REGS or (o == 0xF6 and m & 7 not in (0, 1, 2, 3)):
+                raise No
+            need(m & 7)
+            src, ln = (0, m & 7, 0), 1
+        else:
+            src, ln = operand(k + 1, byte=(o == 0xF6))
+        v, il = (b[k + 1 + ln], 1) if o == 0xF6 else (u32(b, k + 1 + ln), 4)
+        if o == 0xF6 and src[0] == 0:
+            v &= 0xFF
+        ops.append(('TestB' if o == 0xF6 else 'Test',) + src + (1, v, 0))
+        return go(1 + ln + il, 'logic')
+    if o in (0xA9, 0xA8):
+        need(0)
+        ops.append(('Test' if o == 0xA9 else 'TestB', 0, 0, 0, 1, u32(b, k + 1) if o == 0xA9 else b[k + 1], 0))
+        return go(5 if o == 0xA9 else 2, 'logic')
+    # shl/shr/sar r, imm (C1) or 1 (D1)
+    if o in (0xC1, 0xD1) and m >> 6 == 3 and (m >> 3) & 7 in (4, 5, 7) and m & 7 in REGS:
+        need(m & 7)
+        v, ln = (b[k + 2] & 31, 3) if o == 0xC1 else (1, 2)
+        if v == 0:
+            raise No
+        ops.append(('Alu', {4: 10, 5: 11, 7: 12}[(m >> 3) & 7], m & 7, 1, v, 0))
+        wrote(m & 7)
+        return go(ln, 'zs')
+    # inc/dec r
+    if 0x40 <= o <= 0x4F and (o & 7) in REGS:
+        need(o & 7)
+        ops.append(('Alu', 13 if o < 0x48 else 14, o & 7, 1, 1, 0))
+        wrote(o & 7)
+        return go(1, 'zs')
+    # neg/not r
+    if o == 0xF7 and m >> 6 == 3 and (m >> 3) & 7 in (2, 3) and m & 7 in REGS:
+        need(m & 7)
+        neg = (m >> 3) & 7 == 3
+        ops.append(('Alu', 15 if neg else 16, m & 7, 1, 0, 0))
+        wrote(m & 7)
+        return go(2, 'zs' if neg else 'keep')
+    # inc/dec [s+o]
+    if o == 0xFF and (m >> 3) & 7 in (0, 1) and m >> 6 != 3:
+        dst, ln = mem_at(k + 1)
+        if dst[0] != 2:
+            raise No
+        ops.append(('AluMem', 0, dst[1], dst[2], 1 if (m >> 3) & 7 == 0 else 0xFFFFFFFF))
+        return go(1 + ln, 'zs')
+    # imul r, r/m, imm (69 imm32, 6B imm8); imul r, r/m (0F AF)
+    if o in (0x69, 0x6B) and (m >> 3) & 7 in REGS:
+        r = (m >> 3) & 7
+        src, ln = operand(k + 1)
+        v, il = (u32(b, k + 1 + ln), 4) if o == 0x69 else (s8(b, k + 1 + ln) & 0xFFFFFFFF, 1)
+        if src[0] == 0:
+            ops.append(('Move', r, src[1]))
+        else:
+            ops.append(('Load', r) + src)
+        ops.append(('Alu', 17, r, 1, v, 0))
+        wrote(r)
+        return go(1 + ln + il, None)
+    if o == 0x0F and m == 0xAF and (b[k + 2] >> 3) & 7 in REGS:
+        r = (b[k + 2] >> 3) & 7
+        need(r)
+        src, ln = operand(k + 2)
+        ops.append(('Alu', 17, r) + src)
+        wrote(r)
+        return go(2 + ln, None)
+    # sbb r, r: 0 or -1 by the carry
+    if o in (0x1B, 0x19) and m >> 6 == 3 and m & 7 == (m >> 3) & 7 and m & 7 in REGS:
+        if st.flags not in ('cmp', 'add', 'logic'):
+            raise No('sbb on flags not known')
+        ops.append(('Alu', 18, m & 7, 0, m & 7, 0))
+        wrote(m & 7)
+        return go(2, 'zs')
+    # mov r8, r/m8 (8A) / mov r8, imm8 (B0+r): the low byte only
+    if o == 0x8A and (m >> 3) & 7 in (0, 1, 2, 3):
+        r = (m >> 3) & 7
+        need(r)
+        if m >> 6 == 3:
+            if m & 7 not in (0, 1, 2, 3):
+                raise No
+            need(m & 7)
+            src, ln = (0, m & 7, 0), 1
+        else:
+            src, ln = operand(k + 1, byte=True)
+        ops.append(('SetLow', r) + src)
+        return go(1 + ln)
+    if 0xB0 <= o <= 0xB3:
+        need(o - 0xB0)
+        ops.append(('SetLow', o - 0xB0, 1, m, 0))
+        return go(2)
+    # setcc r8
+    if o == 0x0F and 0x90 <= m <= 0x9F and b[k + 2] >> 3 == 0x18 and b[k + 2] & 7 in (0, 1, 2, 3):
+        cc = m - 0x90
+        if cc not in CCS.get(st.flags, ()):
+            raise No
+        need(b[k + 2] & 7)
+        ops.append(('SetCC', b[k + 2] & 7, cc))
+        wrote(b[k + 2] & 7)
+        return go(3)
+    # jcc
+    if 0x70 <= o <= 0x7F or (o == 0x0F and 0x80 <= m <= 0x8F):
+        cc, ln, t = (o - 0x70, 2, k + 2 + s8(b, k + 1)) if o < 0x80 else (m - 0x80, 6, k + 6 + s32(b, k + 2))
+        if cc not in CCS.get(st.flags, ()):
+            raise No
+        if t <= k:
+            raise No('loop')  # not yet
+        ops.append(('Jcc', cc, ('label', t)))
+        return ops, [(t, st.copy()), (k + ln, st)], ln, None
+    # jmp (within: a jump; out: a tail call)
+    if o in (0xEB, 0xE9):
+        ln, t = (2, k + 2 + s8(b, k + 1)) if o == 0xEB else (5, k + 5 + s32(b, k + 1))
+        if 0 <= t < size:
+            if t <= k:
+                raise No('loop')  # not yet
+            ops.append(('Jmp', ('label', t)))
+            return ops, [(t, st)], ln, None
+        if st.pushed or st.saved or st.frame or st.cookie:
+            raise No
+        tt = (at + t) & 0xFFFFFFFF
+        if tt == at:
+            raise No('recursion')
+        p = pops(tt)
+        if p is None:
+            raise No
+        ops.append(('Tail', tt, p))
+        return ops, [], ln, ('pop', p)
+    # jmp r
+    if o == 0xFF and m >> 6 == 3 and (m >> 3) & 7 == 4 and m & 7 in REGS:
+        if st.pushed or st.saved or st.frame or st.cookie:
+            raise No
+        need(m & 7)
+        ops.append(('TailReg', m & 7))
+        return ops, [], 2, ('pop', 0 if not ALL else None)  # a native's: cdecl
+    # push r / imm / r/m
+    if 0x50 <= o <= 0x57 and o - 0x50 in REGS:
+        need(o - 0x50)
+        ops.append(('Push', o - 0x50))
+        st.depth += 1
+        st.pushed += 1
+        return go(1)
+    if o in (0x6A, 0x68):
+        ops.append(('PushImm', s8(b, k + 1) & 0xFFFFFFFF if o == 0x6A else u32(b, k + 1)))
+        st.depth += 1
+        st.pushed += 1
+        return go(2 if o == 0x6A else 5)
+    if o == 0xFF and (m >> 3) & 7 == 6 and m >> 6 != 3:
+        src, ln = mem_at(k + 1)
+        ops.append(('PushVal',) + src)
+        st.depth += 1
+        st.pushed += 1
+        return go(1 + ln)
+    # pop: the cookie's word, or the last kept register
+    if 0x58 <= o <= 0x5F and not st.pushed:
+        r = o - 0x58
+        if st.cookie == 2 and r in REGS:
+            st.cookie = 0
+            st.depth -= 1
+            st.known = st.known - {r}
+            st.written = st.written | {r}
+            return go(1)
+        if st.saved and st.saved[-1] == r and not st.cookie:
+            ops.append(('RestoreReg', r))
+            st.saved = st.saved[:-1]
+            st.written = st.written - {r}
+            st.known = st.known | {r} if r in REGS else st.known
+            st.depth -= 1
+            return go(1)
+        # pop eax/ecx/edx: the locals' one word (`add esp, 4`) into r, the
+        # locals gone (none read after).
+        if r <= 2 and st.frame == 4 and st.depth == 1 and not st.saved and not st.cookie:
+            ops.append(('LoadLocal', r, 0))
+            st.frame = 0
+            st.depth = 0
+            wrote(r)
+            return go(1, None)
+        raise No
+    # call T
+    if o == 0xE8:
+        t = (at + k + 5 + s32(b, k + 1)) & 0xFFFFFFFF
+        if t == at:
+            raise No('recursion')  # the check's stand-in would be its own start
+        n, pop, ln = take(st, pops(t), b, k + 5, t)
+        ln += 5
+        ops.append(('Call', t, n, pop))
+        wrote(0)
+        wrote(1)
+        wrote(2)
+        return go(ln, None)
+    # call r / call [s+o]: a method: all the pushes (or an `add esp` after)
+    if o == 0xFF and (m >> 3) & 7 == 2:
+        if m >> 6 == 3:
+            if m & 7 not in REGS:
+                raise No
+            need(m & 7)
+            op, ln = ('CallReg', m & 7), 2
+        else:
+            src, l2 = mem_at(k + 1)
+            if src[0] == 6 and src[1] in IMPORTS:
+                n, pop, ln = take(st, import_pops(src[1]), b, k + 1 + l2)
+                ln += 1 + l2
+                ops.append(('CallImport', src[1], n, pop))
+                wrote(0)
+                wrote(1)
+                wrote(2)
+                return go(ln, None)
+            if src[0] != 2:
+                raise No
+            op, ln = ('CallMem', src[1], src[2]), 1 + l2
+        under(st, None)
+        n = st.pushed
+        pop = 4 * n
+        if b[k + ln:k + ln + 2] == b'\x83\xC4':
+            if b[k + ln + 2] != 4 * n:
+                raise No
+            ln += 3
+            pop = 0
+        ops.append(op + (n, pop))
+        st.depth -= n
+        st.pushed = 0
+        wrote(0)
+        wrote(1)
+        wrote(2)
+        return go(ln, None)
+    # ret / ret n
+    if o in (0xC3, 0xC2):
+        if st.pushed or st.saved or st.frame or st.cookie:
+            raise No
+        need(0)
+        if o == 0xC3:
+            ops.append(('Ret',))
+            return ops, [], 1, ('pop', 0)
+        v = struct.unpack_from('<H', b, k + 1)[0]
+        ops.append(('RetN', v))
+        return ops, [], 3, ('pop', v)
+    raise No(k)
+
+
+def site(at, nargs):
+    if at in STACK:
+        raise No('moves its caller\'s stack')
+    # A push of eax/ecx/edx first: an argument; if that won't do, the
+    # locals' word.
+    global PUSH_LOCAL
+    PUSH_LOCAL = False
+    try:
+        ops, ex = decode(at, nargs, int(fn[at][1]))
+    except No:
+        PUSH_LOCAL = True
+        try:
+            ops, ex = decode(at, nargs, int(fn[at][1]))
+        finally:
+            PUSH_LOCAL = False
+    # The methods' (one stand-in in the check): one pop, one count.
+    if len({o[-2:] for o in ops if o[0] in ('CallReg', 'CallMem')}) > 1:
+        raise No
+    if ex[1] is None:
+        if ALL:
+            raise No  # jmp r: what it pops not known
+        return ops, 0  # a native's: cdecl
+    return ops, ex[1]
+
+
+def clean(r):
+    """The contract: its tail jumps (EXIT) ours, callers reading what it
+    leaves as it came (REGISTER) ours too; not READ (callers read ECX or
+    EDX it writes: ours's thunk puts them back) nor ENTRY; nor EXIT and
+    REGISTER both (the inventory's contract stops at a tail jump: what
+    it calls "left as it came" its tail's may write).
+    """
+    k = set(filter(None, r[17].split(',')))
+    return k <= {'EXIT', 'REGISTER'} and k != {'EXIT', 'REGISTER'}
+
+
+def fmt(o):
+    return o[0] + ('(' + ', '.join(f'0x{x:X}' for x in o[1:]) + ')' if len(o) > 1 else '')
+
+
+def words(ops, pop):
+    n = [o[2] + 1 for o in ops if o[0] in ('Arg', 'ArgAddr')]
+    n += [o[1] + 1 for o in ops if o[0] in ('StoreArg', 'StoreArgImm')]
+    n += [o[3] + 1 for o in ops if o[0] in ('Cmp', 'Test', 'CmpB', 'TestB', 'PushVal') and o[1] == 5]
+    n += [o[4] + 1 for o in ops if o[0] in ('Load', 'SetLow') and o[2] == 5]
+    n += [o[6] + 1 for o in ops if o[0] in ('Cmp', 'Test', 'CmpB', 'TestB') and o[4] == 5]
+    n += [o[5] + 1 for o in ops if o[0] == 'Alu' and o[3] == 5]
+    n += [o[2] // 4 if o[2] else 8 for o in ops if o[0] == 'Tail']
+    return max(n + [pop // 4, 0])
+
+
 out = []
 if ALL:
     for at, r in sorted(fn.items()):
-        if at in sigs or r[17] not in ('', 'EXIT') or r[14].startswith('Unwind'):
+        if at in sigs or not clean(r) or r[14].startswith('Unwind'):
             continue
         try:
-            ops, k = parse(at, 16)
-        except (No, IndexError, struct.error):
+            ops, pop = site(at, 16)
+        except (No, IndexError, struct.error, KeyError, TypeError):
             continue
-        if k > int(r[1]) or not any(o[0] in ('Call', 'Tail', 'CallReg') for o in ops) or ops[-1][0] == 'TailReg':
+        out.append((at, r[14], words(ops, pop), pop, ops))
+else:
+    for at, (name, sig) in sorted(sigs.items()):
+        r = fn.get(at)
+        if r is None or not clean(r):
             continue
-        n = max([o[2] + 1 for o in ops if o[0] == 'Arg'] + [0])
-        if ops[-1][0] == 'Tail':
-            n = max(n, ops[-1][2] // 4 if ops[-1][2] else 8)
-        out.append((at, r[14], n, ops))
-    print("//! The functions of `native_calls.rs`'s chains of calls that aren't")
-    print("//! natives: (address, its stack words, the bytes it pops, the ops),")
-    print("//! read from the DLL's code by `tools/native_calls.py <game.dll>")
-    print("//! asm=<listing> --all`.")
-    print()
-    print("use super::native_calls::Op::{self, *};")
-    print()
-    print("pub const SITES: &[(u32, u32, u16, &[Op])] = &[")
-    for at, name, nargs, ops in out:
-        pop = ops[-1][2] if ops[-1][0] == 'Tail' else ops[-1][1] if ops[-1][0] == 'RetN' else 0
-
-        def f(o):
-            return o[0] + ('(' + ', '.join(f'0x{x:X}' for x in o[1:]) + ')' if len(o) > 1 else '')
-        print(f"    (0x{at:08X}, {nargs}, {pop}, &[{', '.join(f(o) for o in ops)}]),")
-    print("];")
-    print(len(out), file=sys.stderr)
-    sys.exit(0)
-out = []
-for at, (name, sig) in sorted(sigs.items()):
-    r = fn.get(at)
-    if r is None or r[17] not in ('', 'EXIT'):
-        continue
-    try:
-        ops, k = parse(at, argc(sig))
-    except (No, IndexError, struct.error):
-        continue
-    # Something besides moving arguments: a call at least.
-    if not any(o[0] in ('Call', 'Tail', 'TailReg') for o in ops):
-        continue
-    out.append((at, name, argc(sig), ops))
-print("//! The natives of `native_calls.rs`: (address, its argument count, the")
-print("//! bytes it pops (a tail call's), the ops), read from the DLL's code by")
-print("//! `tools/native_calls.py <game.dll> asm=<listing>`.")
+        try:
+            ops, pop = site(at, argc(sig))
+        except (No, IndexError, struct.error, KeyError, TypeError):
+            continue
+        # cdecl: none popped but a tail call's; a call at least.
+        if pop != 0 and not any(o[0] == 'Tail' for o in ops):
+            continue
+        if not any(o[0] in ('Call', 'Tail', 'CallReg', 'CallMem') for o in ops):
+            continue
+        out.append((at, name, argc(sig), pop, ops))
+if ALL:
+    print("//! The functions of `native_calls.rs`'s ops that aren't natives:")
+    print("//! (address, its stack words, the bytes it pops, the ops), read from")
+    print("//! the DLL's code by `tools/native_calls.py <game.dll> asm=<listing>")
+    print("//! --all`.")
+else:
+    print("//! The natives of `native_calls.rs`: (address, its argument count, the")
+    print("//! bytes it pops (a tail call's), the ops), read from the DLL's code by")
+    print("//! `tools/native_calls.py <game.dll> asm=<listing>`.")
 print()
 print("use super::native_calls::Op::{self, *};")
 print()
 print("pub const SITES: &[(u32, u32, u16, &[Op])] = &[")
-for at, name, nargs, ops in out:
-    pop = ops[-1][2] if ops[-1][0] == 'Tail' else 0
-    def f(o):
-        return o[0] + ('(' + ', '.join(f'0x{x:X}' for x in o[1:]) + ')' if len(o) > 1 else '')
-    print(f"    // {name}")
-    print(f"    (0x{at:08X}, {nargs}, {pop}, &[{', '.join(f(o) for o in ops)}]),")
+for at, name, nargs, pop, ops in out:
+    if not ALL:
+        print(f"    // {name}")
+    print(f"    (0x{at:08X}, {nargs}, {pop}, &[{', '.join(fmt(o) for o in ops)}]),")
 print("];")
 print(len(out), file=sys.stderr)

@@ -29,6 +29,9 @@ pub type Handler = Arc<dyn Fn(&mut Call) -> u64 + Send + Sync>;
 pub struct Call<'a> {
     /// The guest's ESP: the return address, the arguments above it.
     pub esp: u32,
+    /// The guest's EAX when it called (some of the game's functions take
+    /// a value in it).
+    pub eax: u32,
     /// `thiscall`'s `this`, `fastcall`'s first argument.
     pub ecx: u32,
     /// `fastcall`'s second argument.
@@ -68,6 +71,14 @@ pub trait Cpu {
     /// Guest code that calls `handler`: its address. `pop`: the bytes of
     /// arguments it pops on return (`stdcall`), 0 for `cdecl`.
     fn thunk(&mut self, pop: u16, handler: Handler) -> io::Result<u32>;
+
+    /// Keeps the `bytes` below where the guest's calls from here start
+    /// (a handler's locals where the original has them): calls start
+    /// below them till [`Cpu::release`].
+    fn reserve(&mut self, bytes: u32);
+
+    /// Ends the last [`Cpu::reserve`].
+    fn release(&mut self);
 }
 
 /// The backend: the emulator (to be the only one); `WC3RUN_CPU=compat32`
@@ -109,6 +120,22 @@ impl Cpu for Backend {
             #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
             Backend::Compat32(c) => c.thunk(pop, handler),
             Backend::Emu(c) => c.thunk(pop, handler),
+        }
+    }
+
+    fn reserve(&mut self, bytes: u32) {
+        match self {
+            #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+            Backend::Compat32(c) => c.reserve(bytes),
+            Backend::Emu(c) => c.reserve(bytes),
+        }
+    }
+
+    fn release(&mut self) {
+        match self {
+            #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+            Backend::Compat32(c) => c.release(),
+            Backend::Emu(c) => c.release(),
         }
     }
 }
