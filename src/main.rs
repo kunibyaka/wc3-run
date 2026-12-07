@@ -21,9 +21,10 @@ fn main() {
         Some("ini") if args.len() >= 3 => ini(Path::new(&args[1]), Path::new(&args[2]), &args[3..]),
         Some("contract") if args.len() == 2 => contract(Path::new(&args[1]), false),
         Some("contract") if args.len() == 3 && args[2] == "all" => contract(Path::new(&args[1]), true),
+        Some("inventory") if args.len() == 2 || args.len() == 3 => inventory(Path::new(&args[1]), args.get(2).map(Path::new)),
         Some("symbols") if args.len() >= 2 => symbols(Path::new(&args[1]), args.get(2).map(Path::new)),
         Some("storm-diff-one") if args.len() == 3 => storm_diff_one(Path::new(&args[1]), Path::new(&args[2])),
-        Some(exe) if !exe.starts_with("storm") && exe != "replay" && exe != "symbols" && exe != "map-script" && exe != "contract" && exe != "dis" && exe != "ini" => run(Path::new(exe), &args[1..]),
+        Some(exe) if !exe.starts_with("storm") && exe != "replay" && exe != "symbols" && exe != "inventory" && exe != "map-script" && exe != "contract" && exe != "dis" && exe != "ini" => run(Path::new(exe), &args[1..]),
         _ => {
             eprintln!(
                 "usage: wc3-run <War3.exe> [the game's arguments]
@@ -33,6 +34,7 @@ fn main() {
        wc3-run map-script <map.w3x> <text> <instead> <out.w3x> [all]   (a copy, its war3map.j's text replaced: once, or everywhere)
        wc3-run contract <game.dll>   (what each replaced function promises beyond its arguments: hidden entries, exits, registers its callers read)
        wc3-run ini <the game's folder> <file.txt> [<section>:<key>...]   (the file read by Game.dll's own parser of .txt tables: each key's values as the game gets them)
+       wc3-run inventory <functions.tsv> [<folder>]   (Game.dll's functions marked: Ghidra's listing by tools/ghidra/inventory.sh, WC3RUN_GAME_DLL the DLL; default ./inventory/game.dll)
        wc3-run symbols <game.dll> [<folder>]   (what's known of it: .json, .idc, .ghidra.txt; default ./symbols)"
             );
             std::process::exit(2);
@@ -283,6 +285,80 @@ fn symbols(dll: &Path, out: Option<&Path>) -> Result<(), String> {
     Ok(())
 }
 
+/// Game.dll's functions marked by what writing them again whole takes
+/// (`inventory.rs`): `functions.tsv`, `files.tsv`, `natives.tsv` and the
+/// summary, from Ghidra's listing, the symbols and the matched functions.
+fn inventory(listing: &Path, out: Option<&Path>) -> Result<(), String> {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let out = out.map(Path::to_path_buf).unwrap_or_else(|| root.join("inventory/game.dll"));
+    let text = std::fs::read_to_string(listing).map_err(|e| format!("{}: {e}", listing.display()))?;
+    let functions = wc3_run::inventory::parse(&text)?;
+    let mut known: std::collections::HashMap<u32, wc3_run::inventory::Known> = std::collections::HashMap::new();
+    let json = std::fs::read_to_string(root.join("symbols/game.dll-1.26a.json")).map_err(|e| e.to_string())?;
+    let v: serde_json::Value = serde_json::from_str(&json).map_err(|e| e.to_string())?;
+    for f in v["function"].as_array().into_iter().flatten() {
+        let Some(at) = f["at"].as_str().and_then(|a| u64::from_str_radix(a.trim_start_matches("0x").trim_start_matches("0X"), 16).ok()).or(f["at"].as_u64()) else { continue };
+        let k = known.entry(at as u32).or_default();
+        k.name = f["name"].as_str().unwrap_or_default().to_string();
+        if f["source"] == "native" {
+            k.status.push("native");
+        }
+        if f["status"] == "replaced" {
+            k.status.push("replaced");
+        }
+    }
+    // What's replaced in this build (a family's every site), Game.dll's.
+    for (at, name) in wc3_run::game::replaced().into_iter().filter(|(at, _)| (0x6F00_0000..0x7000_0000).contains(at)) {
+        let k = known.entry(at).or_default();
+        if k.name.is_empty() {
+            k.name = name.to_string();
+        }
+        if !k.status.contains(&"replaced") {
+            k.status.push("replaced");
+        }
+    }
+    let matched = std::fs::read_to_string(root.join("matching/functions.txt")).map_err(|e| e.to_string())?;
+    for l in matched.lines().filter(|l| !l.starts_with('#')) {
+        if let Some(at) = l.split_whitespace().nth(1).and_then(|a| u32::from_str_radix(a, 16).ok()) {
+            known.entry(at).or_default().status.push("matched");
+        }
+    }
+    // The DLL itself (WC3RUN_GAME_DLL): the twins need its code.
+    let dll = std::env::var_os("WC3RUN_GAME_DLL").map(std::path::PathBuf::from).ok_or("WC3RUN_GAME_DLL: the game's game.dll (for the twins)")?;
+    let bytes = std::fs::read(&dll).map_err(|e| format!("{}: {e}", dll.display()))?;
+    let pe = wc3_run::pe::parse(&bytes)?;
+    let code = wc3_run::contract::decode(&bytes, &pe)?;
+    let twins = wc3_run::inventory::twins(&functions, &code, (pe.image_base, pe.image_base + pe.image_size));
+    // The contract of each (as if replaced): what stands against it.
+    let all: Vec<(u32, &'static str)> = functions.iter().map(|f| (f.at, "")).collect();
+    let contract: std::collections::HashMap<u32, Vec<&'static str>> = wc3_run::contract::check(&code, &all)
+        .into_iter()
+        .filter(|r| r.problems > 0)
+        .map(|r| {
+            let mut k: Vec<&'static str> = ["ENTRY", "EXIT", "REGISTER"].into_iter().filter(|k| r.lines.iter().any(|l| l.starts_with(k))).collect();
+            // A register the original writes read by a caller after: a
+            // replacement must leave it as the original does.
+            if r.lines.iter().any(|l| !l.starts_with("REGISTER") && l.contains(" read after the call")) {
+                k.push("READ");
+            }
+            (r.at, k)
+        })
+        .collect();
+    let mut m = wc3_run::inventory::mark(functions, &known, twins);
+    m.contract = contract;
+    m.shape = wc3_run::inventory::shapes(&m.functions, &code);
+    std::fs::create_dir_all(&out).map_err(|e| e.to_string())?;
+    let w = |name: &str, data: String| std::fs::write(out.join(name), data).map_err(|e| e.to_string());
+    w("functions.tsv", m.tsv())?;
+    w("files.tsv", m.files())?;
+    w("natives.tsv", m.natives())?;
+    w("twins.tsv", m.twin_groups())?;
+    let summary = m.summary();
+    w("summary.txt", summary.clone())?;
+    print!("{summary}");
+    Ok(())
+}
+
 /// A copy of a map with `text` in its war3map.j replaced by `instead`
 /// (once, or `all` everywhere; it must be there): a test map's line
 /// swapped for another, its line breaks for others.
@@ -385,7 +461,7 @@ fn dis(file: &Path) -> Result<(), String> {
     for i in d.iter() {
         s.clear();
         f.format(&i, &mut s);
-        println!("{s}");
+        println!("{:04x}  {s}", i.ip32());
     }
     Ok(())
 }

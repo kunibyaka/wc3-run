@@ -20,9 +20,32 @@ pub mod join;
 pub mod load_save;
 pub mod jpeg;
 pub mod natives;
+mod leaves;
+mod chains;
+mod tiny;
+mod tiny_sites;
+mod frees;
+mod frees_sites;
+mod wrappers;
+mod ctors;
+mod pooldel;
+mod unwind;
+mod native_calls;
+mod native_calls_sites;
+mod call_chains_sites;
+mod unwind_sites;
+mod pooldel_sites;
+mod ctors_sites;
+mod wrappers_sites;
+mod chains_sites;
+mod object_fields;
+mod object_fields_sites;
+mod natives_simple;
 pub mod random;
 pub mod softfloat;
 pub mod softmath;
+pub mod stpl;
+mod stpl_sites;
 pub mod sounds;
 pub mod stages;
 pub mod strings;
@@ -64,10 +87,10 @@ const ON_BY_DEFAULT: &[&str] = &["Table_Parse", "ijlRead", "Fields_Find", "SStrH
 /// allocated), so not shadowed (ours run and undone, then the original:
 /// the undoing knows writes, not a heap's state). Their checks and the
 /// replays check them.
-const NOT_PURE: &[&str] = &["Table_Parse"];
+const NOT_PURE: &[&str] = &["Table_Parse", "TRefCnt_Release", "Frees_Deleting", "Frees_Fields", "Frees_Calling", "Wrap_StaticMethod", "TSList_Delete", "TSList_ArrayFree", "TSHashTable_MonitorFullness", "TSHashTable_InitBuckets", "TSGrowableArray_Reallocate4", "TSGrowableArray_Reallocate8", "TSGrowableArray_Reallocate12", "TSGrowableArray_Reallocate16", "TSGrowableArray_Reallocate20", "TSGrowableArray_Reallocate24", "TSGrowableArray_New4", "TSGrowableArray_New8", "TSGrowableArray_SetCountPod", "TSGrowableArray_ListsReallocate", "TSGrowableArray_ListsSetCount", "TSHashTable_InternalResize", "TSLink_DeletingDtor", "TSFixedArray_SetMax4", "TSFixedArray_Set4", "TSFixedArray_CopyCtor", "TSGrowableArray_CopyCtor", "Frees_Field0", "Ctor_BaseThenStores", "Pool_Delete", "Unwind_Funclet", "TRefCntPtr_AssignTyped", "TRefCntPtr_CtorTyped", "Pool_New", "TSHashTable_InternalClear", "TSHashTable_Destroy", "TSHashTable_Dtor", "Pool_NewVt", "TSHashTable_Insert", "Native_Calls", "Call_Chain"];
 
 fn all() -> Vec<Replacement> {
-    vec![
+    let mut v = vec![
         jpeg::READ,
         fields::FIND,
         strings::STORM_HASH,
@@ -149,7 +172,53 @@ fn all() -> Vec<Replacement> {
         vectors::VEC4_MUL,
         vectors::LENGTH_CLAMPED,
         tables::PARSE,
-    ]
+    ];
+    v.extend(stpl::all());
+    v.extend(natives_simple::all());
+    v.extend(leaves::all());
+    v.extend(object_fields::all());
+    v.extend(chains::all());
+    v.extend(tiny::all());
+    v.extend(frees::all());
+    v.extend(wrappers::all());
+    v.extend(ctors::all());
+    v.extend(pooldel::all());
+    v.extend(unwind::all());
+    v.extend(native_calls::all());
+    // One check a name (a name's checked once: two families of one name
+    // would leave one unchecked).
+    let mut checks = std::collections::HashMap::new();
+    for r in &v {
+        let c = r.check.map(|f| f as usize);
+        let first = *checks.entry(r.name).or_insert(c);
+        assert!(first == c, "two families named {}", r.name);
+    }
+    // One per address: the first (a family's generated sites may hold one
+    // an earlier replaces).
+    let mut seen = std::collections::HashSet::new();
+    v.retain(|r| {
+        let first = seen.insert(r.at);
+        if !first {
+            log::debug!("{:#x}: {} too, left to the first", r.at, r.name);
+        }
+        first
+    });
+    v
+}
+
+thread_local! {
+    static SITE: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// The replaced function being run: its address (a family's handler reads
+/// its site's own constants there, `stpl`).
+pub fn site() -> u32 {
+    SITE.get()
+}
+
+/// Sets [`site`] (a check calling a family's handler as a site would).
+pub fn set_site(at: u32) {
+    SITE.set(at);
 }
 
 /// What's replaced (where, the name): the coverage in `symbols`.
@@ -273,9 +342,12 @@ pub fn install_once(cpu: &mut dyn Cpu) {
         // Shadowed (WC3RUN_SHADOW=1, the pure ones: those with a check):
         // ours run and undone, the original run (what the game gets), the
         // two compared.
-        let shadow = std::env::var_os("WC3RUN_SHADOW").is_some() && r.check.is_some() && !NOT_PURE.contains(&r.name);
+        // Not one taking EAX (the shadow's original call gives it none).
+        let shadow = std::env::var_os("WC3RUN_SHADOW").is_some() && r.check.is_some() && !NOT_PURE.contains(&r.name) && !r.eax;
         let name = r.name;
+        let at = r.at;
         let handler = std::sync::Arc::new(move |c: &mut crate::cpu::Call| {
+            SITE.set(at);
             if let Some(count) = count {
                 count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
@@ -302,8 +374,14 @@ pub fn install_once(cpu: &mut dyn Cpu) {
     let mut failed = Vec::new();
     if selftest {
         let list: Vec<_> = SWITCHES.lock().unwrap().iter().map(|(n, _, _, c)| (*n, *c)).collect();
+        let mut done: Vec<&str> = Vec::new();
         for (name, check) in list {
             let Some(check) = check else { continue };
+            // A family's sites (`stpl`): one name, checked once.
+            if done.contains(&name) {
+                continue;
+            }
+            done.push(name);
             match check(cpu) {
                 Ok(n) => log::info!("{name}: the same as the original on {n} inputs"),
                 Err(e) => {
@@ -382,10 +460,13 @@ fn shadowed(name: &'static str, ours: fn(&mut crate::cpu::Call) -> u64, original
     let args = c.args();
     if DECLINED.replace(false) {
         let regs = hook::Regs32 { ecx: c.ecx, edx: c.edx, ebx: c.ebx, esi: c.esi, edi: c.edi };
-        return hook::call_regs(c.cpu, original, regs, &args) as u64;
+        let (eax, edx) = hook::call_regs_edx(c.cpu, original, regs, &args);
+        return eax as u64 | (edx as u64) << 32;
     }
+    // The original's EAX and EDX are what the game gets (EDX: a caller may
+    // read it, kept or set).
     let regs = hook::Regs32 { ecx: c.ecx, edx: c.edx, ebx: c.ebx, esi: c.esi, edi: c.edi };
-    let theirs = hook::call_regs(c.cpu, original, regs, &args);
+    let (theirs, theirs_edx) = hook::call_regs_edx(c.cpu, original, regs, &args);
     let mut diffs = Vec::new();
     let (mut ret, mut memory) = (false, false);
     if theirs != r {
@@ -430,7 +511,7 @@ fn shadowed(name: &'static str, ours: fn(&mut crate::cpu::Call) -> u64, original
         let by: Vec<String> = g.iter().flatten().filter(|(_, v)| v.0 + v.1 > 0).map(|(k, v)| format!("{k} {}/{} returned, {} memory", v.0, v.2, v.1)).collect();
         log::info!("shadow: {n} calls; differing: {}", if by.is_empty() { "none".into() } else { by.join(", ") });
     }
-    theirs as u64
+    theirs as u64 | (theirs_edx as u64) << 32
 }
 
 fn hex(b: &[u8]) -> String {

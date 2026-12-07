@@ -132,6 +132,15 @@ fn reg_name(r: Register) -> Option<&'static str> {
 }
 
 pub fn body(code: &Code, entry: u32, starts: &BTreeSet<u32>) -> Body {
+    body_tails(code, entry, starts, false)
+}
+
+/// The replacements that make their original's tail jumps themselves (a
+/// `jmp` out a call of theirs): their jumps not followed, not exits.
+const TAILS: &[&str] = &["Unwind_Funclet", "Native_Calls", "Call_Chain"];
+
+/// [`body`]; `tails`, every unconditional jump a tail call (a call).
+pub fn body_tails(code: &Code, entry: u32, starts: &BTreeSet<u32>, tails: bool) -> Body {
     let mut at = BTreeSet::new();
     let mut exits = Vec::new();
     let mut tables = Vec::new();
@@ -173,7 +182,9 @@ pub fn body(code: &Code, entry: u32, starts: &BTreeSet<u32>) -> Body {
             }
             FlowControl::UnconditionalBranch => {
                 let t = i.near_branch32();
-                if t != entry && starts.contains(&t) {
+                if tails {
+                    calls += 1;
+                } else if t != entry && starts.contains(&t) {
                     exits.push(format!("{a:#x}: jmp {t:#x}, another function's start (a tail call)"));
                 } else {
                     todo.push(t);
@@ -352,7 +363,7 @@ pub fn check(code: &Code, replaced: &[(u32, &'static str)]) -> Vec<Report> {
     let starts: BTreeSet<u32> = code.refs.iter().filter(|(_, v)| v.iter().any(|(_, k)| *k == "call" || *k == "pointer")).map(|(t, _)| *t).collect();
     let mut out = Vec::new();
     for &(at, name) in replaced {
-        let b = body(code, at, &starts);
+        let b = body_tails(code, at, &starts, TAILS.contains(&name));
         let mut lines = Vec::new();
         let mut problems = 0;
         // Hidden entries: references into the body from outside it.
@@ -377,15 +388,18 @@ pub fn check(code: &Code, replaced: &[(u32, &'static str)]) -> Vec<Report> {
             problems += 1;
             lines.push(format!("EXIT {e}"));
         }
-        let keeps: Vec<&str> = ["ecx", "edx"].into_iter().filter(|r| !b.writes.contains(r) && b.calls == 0).collect();
+        // EAX too when the original never writes it (its caller's left:
+        // a caller reading it after the call counts on that).
+        let keeps: Vec<&str> = ["eax", "ecx", "edx"].into_iter().filter(|r| !b.writes.contains(r) && b.calls == 0).collect();
         lines.push(format!(
             "body {} instructions, {} calls; writes {}; leaves {} as they came",
             b.at.len(),
             b.calls,
             b.writes.iter().copied().collect::<Vec<_>>().join(" "),
-            if keeps.is_empty() { "none of ecx, edx".to_string() } else { keeps.join(", ") }
+            if keeps.is_empty() { "none of eax, ecx, edx".to_string() } else { keeps.join(", ") }
         ));
-        // Call sites reading ECX/EDX after the call (EAX is the result).
+        // Call sites reading ECX/EDX after the call (EAX is the result,
+        // unless the original leaves it).
         let sites: Vec<(u32, &str)> = code.refs.get(&at).into_iter().flatten().copied().filter(|(f, _)| !b.at.contains(f)).collect();
         let mut reading: BTreeMap<&str, Vec<u32>> = BTreeMap::new();
         let mut pointers = 0;
@@ -399,7 +413,7 @@ pub fn check(code: &Code, replaced: &[(u32, &'static str)]) -> Vec<Report> {
                 continue;
             }
             for r in read_after(code, from) {
-                if r == "ecx" || r == "edx" {
+                if r == "ecx" || r == "edx" || r == "eax" && keeps.contains(&"eax") {
                     reading.entry(r).or_default().push(from);
                 }
             }

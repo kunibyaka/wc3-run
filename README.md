@@ -16,7 +16,7 @@ in its own window (macOS) or as a process.
   `user32`, `gdi32`, `d3d8/` on wgpu, `opengl32`, `mss32`, `wsock32`,
   `net`, `sound`, `midi`, `x87` …; `host/`: running in a host's window),
   `game/` (replaced functions: `softfloat`, `softmath`, `view`, `glyphs`,
-  `stages`, `load_save`, `join` …), `jass/` (our JASS VM's host), `hook.rs`,
+  `stages`, `load_save`, `join`, `stpl` …), `inventory.rs`, `jass/` (our JASS VM's host), `hook.rs`,
   `storm.rs`, `contract.rs`, `symbols.rs`, `fonts.rs`, `crash.rs`.
   `matching/` (byte-matched sources), `symbols/`, `inventory/`,
   `tools/` (replays, ghidra), `examples/`.
@@ -24,7 +24,7 @@ in its own window (macOS) or as a process.
   `-loadfile` (never menu clicks in tests). Other commands: `storm`,
   `storm-diff`, `storm-diff-one` (Storm.dll as the reference MPQ reader),
   `replay`, `map-script`, `dis`, `ini` (the game's BNI parser on a file),
-  `contract [all]`, `symbols`. Env: `WC3RUN_*` (CPU, JASS, SHADOW,
+  `contract [all]`, `symbols`, `inventory` (Game.dll marked: below). Env: `WC3RUN_*` (CPU, JASS, SHADOW,
   DESYNC, FPS, SCRIPT, RENDERER, JOIN, UDP_PORT, SIZE, SHOT …), each
   explained where it's used below.
 - **Test:** `cargo test` (`tests/matching.rs`, `x87.rs`, `fonts.rs`,
@@ -823,6 +823,328 @@ First run (2026-11-30, the 19 maps of `../maps` and the game's 108):
    Mac with this macOS); on a Mac its decompiler is built once
    (`support/gradle/gradlew buildNatives`).
 
+## Game.dll marked: what can be rewritten whole
+
+`wc3-run inventory <listing.tsv>` (`src/inventory.rs`) marks every
+function of Game.dll by what it reaches, so whole pieces can be picked to
+write in Rust. The listing is Ghidra's (`tools/ghidra/inventory.sh
+<game.dll> <out.tsv>`, `Inventory.java`: each function's size, direct
+callees (tail jumps too), indirect calls and jumps, imports, reads and
+writes of writable memory, x87 instructions, the source files its strings
+name). `WC3RUN_GAME_DLL` gives the DLL (for the twins). Written to
+`inventory/game.dll/`:
+
+- `functions.tsv`: each function's **kind**, what it reaches (functions,
+  bytes), callers, source file (`~`: between two of the same file),
+  status (native, replaced, matched), what blocks it, its twins' group,
+  its contract's problems if replaced (ENTRY, EXIT, REGISTER; READ: a
+  caller reads ECX or EDX it writes), a short
+  one's shape (its code, numbers `#`).
+- `files.tsv`: by source file, how much of each kind; `natives.tsv`: the
+  JASS natives so; `twins.tsv`: the twins' groups; `summary.txt`.
+
+Kinds, of a function and all it calls:
+
+| kind | means |
+|---|---|
+| `pure-leaf` | no calls, no globals: arguments and the memory they point to |
+| `leaf` | no calls, globals read or written |
+| `pure-tree` / `tree` | only calls inside Game.dll, closed (without / with globals) |
+| `runtime-tree` | closed but for the runtime (`inventory::RUNTIME`: Storm's SMem/SStr, `memset`, `memcpy`, `_ftol2` …) |
+| `open` | reaches an indirect call, another import, or a jump into a middle (`blocks` names them) |
+
+1.26a: 9502 pure leaves, 1435 leaves, 5121 pure trees, 1591 trees, 9850
+runtime trees, 44748 open (the most by indirect calls: virtual methods,
+41503). **Twins**: functions of the same instructions but for the globals
+and the functions they name (masked in a hash of each one's code), the
+compiler's copies of a template in each object: 2799 groups of 37465
+functions, 1008 groups (19279) closed. One Rust function replaces a group.
+
+**Families** (`src/game/stpl.rs`, Storm's `stpl.h` templates): a
+replacement listed at each site (`src/game/stpl_sites.rs`, made by
+`tools/stpl-sites.sh`, `tools/twins.py` over `functions.tsv`; a family whose code calls another
+keeps the sites whose call goes to that one's twins), one name for all,
+its check run once (each site shadowed). A handler reads its site's own
+constants (a vtable's address in its code) at `game::site()`, the
+replaced function being run. In now (3398 sites):
+
+| name | sites | what |
+|---|---|---|
+| TSList_Clear | 384 | an intrusive list's every link unlinked, then its terminator |
+| TSList_UnlinkAll | 185 | an intrusive list's every link unlinked (its offset read) |
+| TSList_UnlinkAll0 | 68 | the same, the link at an object's start |
+| TSList_Clear0 | 74 | `TSList_Clear` over `UnlinkAll0` |
+| TSList_Delete | 156 | a list's deleting destructor: `UnlinkAll`, its terminator unlinked, with flags bit 0 the list freed (SMemFree, the file from the site's code; checked with SMemFree's import a stand-in, the frees compared; not shadowed) |
+| TSList_ArrayFree | 156 | an array of lists freed: each list's objects and terminator unlinked, then the data freed (SMemFree's stand-in in the check) |
+| TSHashTable_MonitorFullness | 155 | a bucket's chain counted into the table's fullness; past 0xd the site's own `InternalResize` called (a stand-in in the check: its calls compared) |
+| TSHashTable_InitBuckets | 126 | a table's buckets made anew: mask 3, the site's own `SetCount(4)` (a stand-in in the check), each bucket not of offset 4 unlinked and emptied |
+| TSGrowableArray_Reallocate4 / 8 / 12 / 16 / 20 / 24 | 98 / 36 / 9 / 13 / 11 / 7 | an array's new max (its elements of that size): SMemReAlloc in place (flag 0x10), else SMemAlloc, the elements copied, the old block freed (Storm's three a stand-in each in the check, `frees::ImportSeen`: its calls compared; one site left by its contract, a caller reads ECX) |
+| TSGrowableArray_New4 / New8 | 64 / 16 | one more element: past the max, the granularity (0: the site's own `Pow2Capped` call) rounded up to and the site's own `Reallocate` called; EAX the new element (stand-ins for both calls in the check) |
+| TSGrowableArray_SetCountPod | 33 | the count set; more than the count and the max: room made as `New`'s |
+| TSGrowableArray_ListsReallocate | 155 | an array of lists' new max: the lists past it emptied, grown in place or a new block whose lists start empty (the old ones' offsets) while the old ones are emptied, the old freed (Storm's stand-ins in the check) |
+| TSGrowableArray_ListsSetCount | 155 | an array of lists' count: more, room made (the site's own Pow2Capped and Reallocate) and new empty lists (offset 0xdddddddd); fewer, the lists past it emptied |
+| TSHashTable_InternalResize | 126 | a table's buckets resized: every node into a list of its own (the original's on its stack, ours in a block of its own: none left pointing at it), the site's own `ListsSetCount`, the buckets emptied with offset 4, the mask set, each node linked last in its new bucket |
+| TSHashTable_InternalClear | 156 | the count 0, the list of all emptied, each bucket's nodes unlinked (warn) or given to the table's virtual `delete` (a stand-in that unlinks in the check) |
+| TSHashTable_Destroy | 156 | the site's own InternalClear(1), count 0, mask -1, the site's own lists' free on the buckets, which are zeroed |
+| TSHashTable_Dtor | 156 | the vtable, the site's own InternalClear(1), lists' free and UnlinkAll, the list of all's terminator unlinked; EAX this + 8 |
+| TSHashTable_Insert | 139 | `New(hash, a, b)`: the site's own InitBuckets on a mask of -1, the bucket `hash & mask` (again after the site's own MonitorFullness says it grew), the node made by the table's `vtable[1](bucket, a, b)`, its link in the list of all put last |
+| TSLink_DeletingDtor | 36 | the vtable written (the site's), the link at +4 unlinked, flag 1: this freed (SMemFree's stand-in in the check) |
+| TSFixedArray_SetMax4 | 19 | the max set; data or a max: the data reallocated to max * 4 (SMemReAlloc) |
+| TSFixedArray_Set4 | 18 | the max set, the data reallocated (as SetMax4), the source's words copied, the count set |
+| TSFixedArray_CopyCtor / TSGrowableArray_CopyCtor | 73 / 58 | three words 0, the site's own `Set` given the source's count and data (a stand-in in the check); the growable's granularity copied too |
+| Frees_Field0 | 18 | the pointer at 0 freed (SMemFree) and zeroed when set |
+| TRefCntPtr_AssignTyped | 1009 | `operator=(T* p)` with a type check: p kept if IsA(p's GetTypeId (vtable +0x1c), the class's id (the site's own call)), else null; the old one's count one less (at 0 its vtable +0 called), the new one's one more (stand-ins for the calls and methods in the check) |
+| TRefCntPtr_CtorTyped | 1010 | null, then the site's own `operator=` given p (the original's exception frame left out: nothing throws through it) |
+| Pool_New | 359 | a pool's `New(size)`: the site's own `Alloc(size, file, -2)` on the pool, then on a block the site's own constructor (the exception frame left out) |
+| Pool_NewVt | 320 | Pool_New with the vtable written after the constructor |
+| TSList_LinkNode | 31 | an object's link moved: before a relative (none: last), or after it (how 1; none: first) |
+| TSList_LinkNode0 | 22 | the same, the object its own link (offset 0) |
+| TSGrowableArray_Fill8 / Fill4 | 11 / 11 | elements first .. first + count (at most the count) set to a value (read again for each) |
+| TSLink_Unlink | 49 | a link out of its list |
+| TSLink_UnlinkTwo | 76 | an object's two links (+0xc, +4) unlinked |
+| TSLink_UnlinkTwoIf | 60 | the same (+4, +0xc), if the first has a next |
+| TRefCnt_Release | 2064 | a count one less; at 0 the object's delete (its vtable's first) called back in the guest, its EAX returned (not shadowed: the delete isn't undone) |
+| TSHashTable_New / New10 | 127 / 17 | a hash table's constructor: its vtable (each site's own), its list empty (link offset 0xc / 0x10), mask -1 |
+| LinkedObject_Delete | 17 | a destructor: its vtable (the site's), its link at +4 unlinked |
+| TSHashTable_Ptr | 28 | a hash table's node of a hash, along its bucket's chain |
+| TSHashTable_PtrKey | 20 | the same, of a hash and a key (+0x14) |
+| TSHashTable_PtrKey4 | 5 | the same, the hash at +4, the key at +0x18 |
+| TSHashTable_PtrName / PtrNameCase | 34 / 18 | the same, by a name: its hash Storm's (SStrHashHT: ours), the node's name at +0x14 compared (SStrCmpI / SStrCmp: ours, a null pointer the original's); the sites whose calls go to those imports (`twins.py`'s `=<address>@<offset>`) |
+| Pow2Capped8 / 10 / 12 / 16 / 21 / 32 / 64 | 81 / 12 / 16 / 25 / 167 / 30 / 108 | a size's highest power of two, capped (the cap also written at +0xc) |
+| Pow2Capped8NoWrite / 64NoWrite | 24 / 13 | the same, the cap not written |
+
+Each the same as the original on 100,000 lists or sizes built in guest
+memory (memory and EAX compared; EAX not where the original leaves the
+caller's); shadowed on a map's load, about 530,000 calls (the hash
+lookups the most), none different. With every replacement on, the
+Windows replay `(2)HillsOfGlory` (`WC3RUN_DESYNC=1`): 698 turns the same. `TSList_UnlinkAll`'s loop jumps back to +2, into
+the jump a switch puts there: `hook::trampoline` moves such a function
+whole (`moved_whole`: its body read linearly, re-encoded elsewhere, its
+branches within it following; none with an indirect jump). The contract (`WC3RUN_SELFTEST`)
+leaves out a site entered in its middle (one TSLink_UnlinkTwo).
+
+**Natives of a line or two** (`src/game/natives_simple.rs`, 71): the
+44 `Convert*` (`mov eax, [esp+4]; ret`, the whole function their
+`starts`: one check), `GetHandleId`, `IsHeroUnitId`, `VersionGet`, and the
+game setup's getters and setters through `[0x6FAB65F4]` (players, teams,
+game types, map flags, speed, placement, difficulty, densities, start
+locations and their priorities, fog). The empty natives (`DebugBreak`,
+`DisplayText*`, `SetTerrainFog`, ...) are among the tiny functions. Checked on two copies of a made-up setup the global
+pointed at in turn (memory and EAX), 20,000 inputs each; shadowed, and
+`tests/maps/jass.sh`, `execute.sh` the same with every replacement on.
+
+**Single leaves** (`src/game/leaves.rs`, 26): the most called
+`pure-leaf` functions whose contract is clean (`functions.tsv`'s
+`contract` column empty): FourCC_Hash (a code's Storm hash, 2133
+callers), FreeList_Push (1238), FourCC_FromText / ToTextTrim / Signed,
+IdList_Take / Add, Get3, Ends_Equal, IndirectIf, setters that mark a
+dirty flag, two constructors, TSList_Init, Push4, Zero6, IsHeroId,
+Stack_Top, Bits16 …; each on 100,000 inputs in two copies of a page,
+shadowed (about 250,000 calls, none different), the replay the same. Left
+out: four whose callers read ECX or EDX after them, which the original
+keeps and compat32's thunk doesn't (`wc3-run contract`); `__aullshr`,
+which takes CL and EAX: a switch passing EAX takes ECX for its return
+address (the replay differed at turn 2; the check, calling ours directly,
+couldn't see it).
+
+**An object's data field by its id** (`src/game/object_fields.rs`, 87:
+ItemData_Field 19, UnitData_Field 53, Data4218_Field 15, found by
+`tools/field-getters.py`, each site's table and field read in its code):
+the id's Storm hash (FourCC_Hash), its node in the game's items' or units'
+table (TSHashTable_PtrKey), a field: behind IsItemIdPowerup, Sellable,
+Pawnable, GetFoodMade, GetFoodUsed, GetUnitPointValueByType (natives that
+`jmp` there; their own entries fail the contract: ENTRY, EXIT) and their
+other callers: Rust calling Rust, the whole tree. Checked with the game's
+table object swapped for a made-up one (8 buckets, 24 nodes, ids asked
+and not, a key off by one), 2,000 inputs a site.
+
+**Class numbers** (`src/game/chains.rs`, 458 sites): a root `xor eax,
+eax; ret 4` (78) and each subclass's "its parent's plus N" (380): one
+handler walks the site's chain in the code to its root (the roots by
+list: a replaced one's first bytes are a jump), found by
+`tools/class-chains.py` (chains ending at a root, contracts clean). Each
+site's original against ours; shadowed (about 40,000 calls), the replay
+the same.
+
+**Tiny functions by shape** (`src/game/tiny.rs`, 7581 sites): the
+`shape` column of `functions.tsv` (a short function's code, its numbers
+`#`) grouped, leaves whose contract is clean: `mov eax, a; ret [n]`
+(5674 constants), a constant stored at this (+b) (264), a field set from
+an argument (59), a field read (143), a field's address (21), this (83),
+a bit field (35), a field copied out through the argument or in from it
+(32), an argument returned (11), a field 0 / not 0 / positive (5), a
+field or 0 on a null this (6), a pointer's pointer's field (3), a
+constant stored through the argument (3); AL or AX set, EAX or-ed (36:
+the caller's EAX the handler's first argument, `eax: true`, not
+shadowed: the shadow's original gets no EAX); a global's
+read (37), plus N (29), set from ECX (25), to a constant (4), and-ed
+(13), stored through the argument (24); `ret [n]` doing nothing (475) and
+`xor eax, eax; ret [n]` (589), shorter than the 5-byte jump: taken when
+int3 padding follows (`hook::trampoline` moves such a one whole). A
+global's check: the original and ours from the same word, it put back
+after; EDX compared too (`hook::call_regs_edx`). The contract counts EAX too when the original never writes it: a
+caller at 0x6f6831b2 compares the EAX of the call before past a store's
+call (LTCG's), so that store is left. Their numbers
+in `tiny_sites.rs` from the DLL's code (`tools/tiny.py`; a replaced one's
+first bytes are a jump), one handler for all. Every site's original
+against ours; shadowed (about 490,000 calls, none different), the replay
+the same. It found a fault of the shadow itself: the game got EDX 0 from a
+shadowed call (only EAX came back from the original; a virtual call's
+caller read EDX): `call_stub` keeps what the function leaves in EDX now
+(`hook::call_regs_edx`), the shadow returns both.
+
+**Destructors that only free** (`src/game/frees.rs`, 4046 sites; 156 of them TSList_Delete's first): of any
+kind but for Storm's SMemFree (#403, through the import's jump at
+0x6f6eb558) and the functions they call (called in the guest: open ones
+too, most deleting destructors' own), their code a few ops: a field's
+block freed if not null (EAX its value or SMemFree's answer), constants
+stored (a vtable, cleared fields, EAX's 0), a `thiscall` function of no
+arguments called on this (2955 sites), the deleting ones' `if (flags & 1)
+SMemFree(this)` (some not on a null this), this back (`ret 4`),
+`stdcall` ones' `f(p); SMemFree(p)`, and links unlinked (`TSLink::Unlink`
+inlined, its 51 bytes matched whole; this in EDI, ESI a temporary). The ops, offsets, the function
+called and the file and line given to Storm read from the DLL's code by
+`tools/frees.py` (a decoder of the dozen instructions they're made of;
+each free's call must be SMemFree's) into `frees_sites.rs`. Checked with
+the import's slot pointed at a stand-in and the called function's first
+bytes a jump to another, one for each function (put back after;
+`mem::write` tells the JIT),
+each noting its calls (`cpu.thunk`): two copies of a page, the freed
+fields null or not, each unlinked link in a list of its own or not
+linked, the flags 0 to 3; the pages (pointers into a page moved back),
+the calls and EAX compared. Not shadowed (they free: `NOT_PURE`); the replay the same. One
+is left by its contract (a caller at 0x6f67012c reads the EDX SMemFree
+left).
+
+**A static object's method called** (`src/game/wrappers.rs`, 2150
+sites, the pools' `atexit` destructors): `push` constants, `call K`
+(`mov eax, C; ret`, the object's base), `add eax, d; mov ecx, eax; call
+Y; ret`: ours calls Y on C + d with the constants (`tools/wrappers.py`
+into `wrappers_sites.rs`). Checked with Y's first bytes a jump to a
+stand-in popping what Y pops (its first `ret`, decoded: the pushes must
+match), noting ECX, EDX and the arguments; the objects are the game's
+own, so never called in a check. Not shadowed (`NOT_PURE`).
+
+**Constructors: the base's, then fields set** (`src/game/ctors.rs`, 957
+sites): `push esi; mov esi, ecx; call B`, then stores of constants (the
+vtable, mostly), globals' values (`mov r, [g]`) and registers set since
+(`xor r, r`, `mov r, c`), then `mov eax, esi; pop esi; ret` or `pop esi;
+ret` (`tools/ctors.py` into `ctors_sites.rs`, any B: most are open). Ours
+calls B (ECX and ESI this) and runs the ops; EAX this or as left, EDX as
+left. Checked on every site with B's first bytes a jump to a stand-in
+noting ECX, EDX, ESI (B may be another family's: its jump overwritten and
+put back), two pages compared. Not shadowed (`NOT_PURE`).
+
+**Deletes into a static pool** (`src/game/pooldel.rs`, 1075 sites, a
+pooled class's `delete`): `obj->vtable[1](0)` (its destructor; EDX its
+address, as the original's `call edx`), then the pool's `Free(obj, 0, 0)`
+on C + d (`K`: `mov eax, C; ret`), stdcall (`tools/pooldel.py` into
+`pooldel_sites.rs`). Checked on every site with an object whose vtable
+slot is a stand-in and Free's first bytes a jump to another, each noting
+ECX, EDX and its arguments. Not shadowed (`NOT_PURE`).
+
+**Unwind funclets** (`src/game/unwind.rs`, 10744 sites: what the C++
+runtime calls with a frame's EBP to destroy its locals as an exception
+passes): `mov ecx, [ebp+d]` or `lea ecx, [ebp+d]`, `add ecx, k`, `jmp T`;
+or `T(*(ebp+d2), *(ebp+d))`, cdecl (`tools/unwind.py <game.dll>
+asm=<objdump listing>` into `unwind_sites.rs`; nothing may branch into
+the 5 bytes our jump takes but the start). Ours reads the frame through
+the caller's EBP and calls T. The contract analysis follows a `jmp` into
+T's body (its ENTRY and EXIT problems T's): for the replacements that
+make that tail jump themselves (`contract.rs`'s `TAILS`) it's a call
+(the natives' too).
+Checked on every site on a made-up frame of 64 KB (frames go 22 KB below
+EBP), the original through a trampoline that sets EBP, T a stand-in
+(once for all its sites). Not shadowed (`NOT_PURE`).
+
+**Natives that are a chain of calls** (`src/game/native_calls.rs`, 291:
+an argument's handle to its object, a method on it, the result's field
+...): decoded by `tools/native_calls.py <game.dll> asm=<listing>` into
+`native_calls_sites.rs`, ops on EAX, ECX, EDX, EBX, ESI, EDI (`mov r,
+[esp+k]` the native's argument i, the stack's depth followed;
+immediates, globals, fields, `lea`; pushes (EBX, ESI, EDI's before
+they're written: kept, popped before each `ret`, or before a tail jump:
+Restore); `call T` and `call r` of the pushed; `test eax, eax` and a
+`ret` on 0 (`je` to it, or `jne` past it); `jmp T` and `jmp r` tail
+calls given the native's own arguments, its count from the
+registration's signature, the bytes it pops T's). Ours calls the same
+functions with the same registers and arguments; ECX and EDX after a
+call the callee's (`hook::call_regs_out`), as the original reads them.
+A call's pushes are its own only if every `ret` of the callee pops them
+(none: the functions its jumps out of it go to); a `call` popping
+nothing between pushes and the call they are for isn't this shape.
+
+Checked on every one with every function it calls a stand-in popping
+what that one pops, leaving ECX and EDX as they came, answering a
+pointer into the object or 0 (one call at a time, of those a 0 is looked
+at after). The object: 128 KB at 0x90900000 of 0x90 bytes, so every
+field read is 0x90909090, every vtable word too, and a method called
+NOP-slides into a jump to its stand-in (methods of one pop and count a
+site: one stand-in). The arguments, ECX, EDX, EBX, ESI, EDI point into
+it, the globals read it for the while; each call's function, ECX, EDX,
+EBX, ESI, EDI, arguments, and EAX compared. Not shadowed (`NOT_PURE`);
+their tail jumps are ours (`contract.rs`'s `TAILS`).
+
+**Other functions of that shape** (Call_Chain, `native_calls.py --all`
+into `call_chains_sites.rs`, 3668 not replaced by an earlier family):
+the same ops, `ret n` too; the stack words given as far as `[esp+k]`
+reaches (a cdecl tail call's: 8). The inventory's contract column has
+READ for a function whose callers read ECX or EDX after calling it (it
+writes them): those left out.
+
+**Calls back into the guest nest**: a replacement calling a guest
+function that calls a replaced one ... is one host frame of about 1.7 KB
+each time (`hook::call_fast`, 2048 deep at most: a tree of objects each
+deleting its children goes past 60). The main thread's stack is 8 MB, and
+guest and host threads are given 8 MB too.
+
+### What's left, and the next families
+
+`inventory/game.dll/summary.txt` after Call_Chain (1.26a; replaced
+counts a function whatever family took it):
+
+| kind | functions | replaced | left |
+|---|---:|---:|---:|
+| `pure-leaf` | 9502 | 7529 | 1973 |
+| `leaf` | 1435 | 1219 | 216 |
+| `pure-tree` | 5121 | 4248 | 873 |
+| `tree` | 1591 | 314 | 1277 |
+| `runtime-tree` | 9850 | 6770 | 3080 |
+| `open` | 44748 | 19308 | 25440 |
+| all | 72247 | 39388 | 32859 |
+| JASS natives (`natives.tsv`) | 1291 | 398 | 893 |
+
+The next families, most functions first (counts of the left ones;
+`functions.tsv`'s twins column for the groups, its shape column for
+the short ones):
+
+| family | left | what it needs |
+|---|---:|---|
+| twins 6f0638e0, 6f06ea40, 6f063980, 6f06aef0, 6f300210 (factories: `sub esp, k`, a local object built, methods on it, `setcc`) | 555 + 448 + 424 + 218 + 156 | stack locals in `native_calls.py` (`[esp+k]` writes, `lea r, [esp+k]` given a guest scratch frame as `meta.rs`'s `scratch()`), `setcc`, `or`/`sub` on registers |
+| adjustor thunks `sub ecx, #; jmp T`, `add ecx, #; jmp T`, `mov ecx, [ecx+#]; jmp T`, `mov ecx, #; jmp T` | 166 + 93 + 13 + 13 | `add`/`sub r, imm` as `Lea(r, r, ±k)` in `native_calls.py` (Call_Chain then) |
+| JASS natives: a test of a callee-saved register (`test esi, esi; je` to the pops and `ret`) | 182 + 37 | ZeroOut on ESI/EDI, and `cmp byte [r], 0; je` the same |
+| JASS natives with an SEH frame (`mov eax, fs:[0]`) | 86 | the frame's push and pop as `unwind.rs` reads them |
+| JASS natives `and r, [r+k]` / `cmp r, -1; jne` (a handle's slot lookup, MeleeDifficulty) | 63 + 20 + 31 | branches: a small op tree (`If(cond, ops, ops)`) in place of the one ZeroOut |
+| JASS natives `add eax, 0x80200` (a handle to its index: GetTriggering*) | 51 | `add`/`cmp`/`ja` as above |
+| JASS natives with locals (`sub esp, k`) | 38 + 36 + 19 + 8 | the factories' stack locals |
+| stores then a tail jump: `mov [ecx], #; jmp`, `or`/`and [ecx+#], #; jmp`, `mov [ecx+#], #; jmp` | 48 + 18 + 8 | Store ops; the check compares the object's 128 KB after (written words) |
+| virtual tail jumps `mov eax, [ecx]; mov edx, [eax+#]; jmp edx` (and ECX from a field first) | 49 + 22 + 21 + 10 | a replacement that jumps (no host frame: its pop unknown), or each vtable's methods' pops |
+| x87: `fld [esp+#]; fstp [ecx+#]; ret #`, `fld [ecx+#]; ret` | 25 + 14 | ST0 out of a replacement (`Call`'s x87 state) |
+| `mov eax, #; ret` (constants), `jmp T` alone | 21 + 16 | Call_Chain without a call (now it asks for one) |
+| `push ecx; call [import]; ret`, `mov eax, [ebp-#]; push eax; call T; pop ecx; ret` (funclets with a call) | 14 + 14 | `call [m]` through the IAT; EBP-based args as `unwind.rs` |
+
+How a stage is checked (all of these, then commit and push): build;
+`selftest.sh` (`WC3RUN_SELFTEST=1 WC3RUN_REPLACE=1` on
+`tests/maps/execute`'s map: "the same as the original on N inputs", no
+panic, no SIGSEGV); the HillsOfGlory replay with `WC3RUN_DESYNC=1
+WC3RUN_REPLACE=1` (698 turns the same); `WC3RUN_REPLACE=1
+tests/maps/jass.sh`, `execute.sh`, `saveload.sh` (the same); then
+`WC3RUN_GAME_DLL=<game.dll> wc3-run inventory <listing.tsv>` again and
+`inventory/` committed. A script running these must not `pkill -f` a
+pattern its own parent shell's command line holds (it kills itself). A
+crash in the game with a new family: bisect its sites (a temporary
+range variable over the sites' list) and read the culprit's listing.
+
 ## The display
 
 The game draws the display's own pixels: on a Retina display (scale 2) a
@@ -892,7 +1214,9 @@ replacement against its original reached through its trampoline (50 with
 checks: the same), so the trampolines are checked with them; the replay's
 1500 turns are the same with every switch off and with every one on. A
 trampoline is refused (the function left as it is) when the function
-returns or jumps away within its first 5 bytes, or jumps back into them.
+returns or jumps away within its first 5 bytes (but a return followed by
+int3 padding: moved whole), or jumps back into them and can't be moved
+whole.
 
 **Shadow checks** (`WC3RUN_SHADOW=1`, with `WC3RUN_REPLACE`): on the live
 game, every call of a pure replacement (one with a check: 50; not the
@@ -1212,6 +1536,13 @@ OpenGL one kept as the reference (`WC3RUN_RENDERER=gl`):
   30-50 frames a second with the synchronization above; what's left is
   the game's own code (a third), encoding ~1500 draws (a third) and our
   Direct3D layer (a fifth).
+- **One picture on every backend** (Metal, Vulkan, DX12, GL/GLES:
+  `WGPU_BACKEND=gl` etc. picks one): the depth buffer is read by the
+  occlusion, its blur and the water's reflections as an unfilterable
+  float texture (`texture_2d<f32>`, `textureLoad(...).r`), never as a
+  `texture_depth_2d`: naga's GLSL makes that a `sampler2DShadow`, no
+  `texelFetch` (on GL a black screen: every pipeline reading it invalid).
+  Checked on the Linux VM's GL (virgl) and Vulkan (llvmpipe).
 - **Better than the game asked**: the back buffer multisampled
   (`WC3RUN_MSAA`, 4 by default; resolved at each pass's end), textures
   filtered linearly anisotropic (`WC3RUN_ANISO`, 16 by default; their

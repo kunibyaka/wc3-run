@@ -35,6 +35,14 @@ pub fn trampoline(addr: u32) -> io::Result<(u32, u32)> {
         }
         // A return or a jump among them: the function ends (or leaves)
         // before 5 bytes, and the jump back would land past its end.
+        // Unless only int3 padding follows (a tiny function: `ret`, `xor
+        // eax, eax; ret`): it moved whole, the jump back never reached.
+        let end = len + i.len() as u32;
+        if i.flow_control() == FlowControl::Return && end < 5 && code[end as usize..5].iter().all(|&b| b == 0xCC) {
+            moved.push(i);
+            len = 5;
+            break;
+        }
         if matches!(i.flow_control(), FlowControl::Return | FlowControl::UnconditionalBranch | FlowControl::IndirectBranch) && len + (i.len() as u32) < 5 {
             return Err(io::Error::other(format!("{addr:#x}: leaves within its first 5 bytes")));
         }
@@ -48,6 +56,14 @@ pub fn trampoline(addr: u32) -> io::Result<(u32, u32)> {
         if t > addr && t < addr + len {
             return Err(io::Error::other(format!("{addr:#x}: a jump within its first {len} bytes")));
         }
+    }
+    // A jump from further on in the function back into them (a loop to its
+    // start, `jmp +2`): it would land in the middle of the jump put there.
+    // The function's body read on (linearly) till it ends: a return or a
+    // jump with no branch seen past it, at most 4 KiB.
+    // Then the whole function is moved (its branches within it follow it).
+    if let Some(from) = jumps_into(addr, len) {
+        return moved_whole(addr).map(|at| (at, len)).ok_or_else(|| io::Error::other(format!("{addr:#x}: {from:#x} jumps into its first {len} bytes, and it can't be moved whole")));
     }
     // A slot of 64 bytes in a page of them (moved instructions grow: a
     // short jump becomes a long one).
@@ -72,6 +88,85 @@ pub fn trampoline(addr: u32) -> io::Result<(u32, u32)> {
     Ok((at, len))
 }
 
+/// The function at `addr` (read on from its start till it ends, as
+/// [`jumps_into`]) copied whole elsewhere, its branches within it to the
+/// copy, those out of it to where they went: the copy's address. None for
+/// one with an indirect jump (a switch's table names the old places) or
+/// longer than 1 KiB.
+fn moved_whole(addr: u32) -> Option<u32> {
+    use iced_x86::{BlockEncoder, BlockEncoderOptions, Decoder, DecoderOptions, FlowControl, InstructionBlock};
+    let code = unsafe { mem::slice(addr, 0x400) }.to_vec();
+    let mut d = Decoder::with_ip(32, &code, addr as u64, DecoderOptions::NONE);
+    let (mut reach, mut body) = (addr, Vec::new());
+    loop {
+        if !d.can_decode() {
+            return None;
+        }
+        let i = d.decode();
+        if i.is_invalid() || i.flow_control() == FlowControl::IndirectBranch {
+            return None;
+        }
+        body.push(i);
+        let end = i.next_ip32();
+        if matches!(i.flow_control(), FlowControl::ConditionalBranch | FlowControl::UnconditionalBranch) {
+            let t = i.near_branch_target() as u32;
+            if t > reach && t < addr + 0x400 {
+                reach = t;
+            }
+        }
+        if matches!(i.flow_control(), FlowControl::Return | FlowControl::UnconditionalBranch) && end > reach {
+            break;
+        }
+    }
+    static POOL: std::sync::Mutex<(u32, u32)> = std::sync::Mutex::new((0, 0x1000));
+    // Encoded once to know its size (a short branch may grow), then at its
+    // place.
+    let size = BlockEncoder::encode(32, InstructionBlock::new(&body, 0x1000_0000), BlockEncoderOptions::NONE).ok()?.code_buffer.len() as u32 + 16;
+    let at = {
+        let mut p = POOL.lock().unwrap();
+        if p.1 + size > 0x1000 {
+            *p = (mem::map(0, 0x1000, true).ok()?, 0);
+        }
+        p.1 += (size + 15) & !15;
+        p.0 + p.1 - ((size + 15) & !15)
+    };
+    let r = BlockEncoder::encode(32, InstructionBlock::new(&body, at as u64), BlockEncoderOptions::NONE).ok()?;
+    if r.code_buffer.len() as u32 > size {
+        return None;
+    }
+    unsafe { mem::write(at, &r.code_buffer) };
+    Some(at)
+}
+
+/// The first branch of the function at `addr` (read on from its start till
+/// it ends) that goes into (addr, addr + len).
+fn jumps_into(addr: u32, len: u32) -> Option<u32> {
+    use iced_x86::{Decoder, DecoderOptions, FlowControl};
+    let code = unsafe { mem::slice(addr, 0x1000) }.to_vec();
+    let mut d = Decoder::with_ip(32, &code, addr as u64, DecoderOptions::NONE);
+    let mut reach = addr;
+    while d.can_decode() {
+        let i = d.decode();
+        if i.is_invalid() {
+            return None;
+        }
+        let end = i.next_ip32();
+        if matches!(i.flow_control(), FlowControl::ConditionalBranch | FlowControl::UnconditionalBranch) {
+            let t = i.near_branch_target() as u32;
+            if t > addr && t < addr + len && i.ip32() >= addr + len {
+                return Some(i.ip32());
+            }
+            if t > reach {
+                reach = t;
+            }
+        }
+        if matches!(i.flow_control(), FlowControl::Return | FlowControl::UnconditionalBranch | FlowControl::IndirectBranch) && end > reach {
+            return None;
+        }
+    }
+    None
+}
+
 /// A function made switchable: its start jumps to a stub that reads a
 /// byte (`flag`): 0 the original's code (through its trampoline: nothing
 /// of the call touched), else `handler` (a thunk). Switched at any time by
@@ -89,6 +184,7 @@ pub fn switchable(cpu: &mut dyn Cpu, addr: u32, pop: u16, handler: Handler, on: 
 /// [`switchable`] for a function that takes a value in EAX: on, EAX goes
 /// on the stack as the first argument (`pop ecx; push eax; push ecx`), so
 /// the handler has it as `arg(0)` and pops 4 bytes more than the original.
+/// ECX is the return address in the handler: not for one that takes ECX.
 pub fn switchable_eax(cpu: &mut dyn Cpu, addr: u32, pop: u16, handler: Handler, on: bool) -> io::Result<Switch> {
     switchable_with(cpu, addr, pop + 4, handler, on, &[0x59, 0x50, 0x51])
 }
@@ -238,7 +334,7 @@ fn install_probe(cpu: &mut dyn Cpu, addr: u32, len: u32, handler: impl Fn(&mut R
 fn call_stub(cpu: &mut dyn Cpu, func: u32, eax: u32, r: Regs32, args: &[u32]) -> u32 {
     use std::cell::Cell;
     const DEPTHS: u32 = 32;
-    const DATA: u32 = 32;
+    const DATA: u32 = 64;
     const CODE: u32 = 0x80;
     thread_local! {
         static PAGES: Cell<(u32, u32)> = const { Cell::new((0, 0)) };
@@ -259,6 +355,12 @@ fn call_stub(cpu: &mut dyn Cpu, func: u32, eax: u32, r: Regs32, args: &[u32]) ->
                     c.extend(op);
                     c.extend(at(o));
                 }
+                // mov [d+32], edx; mov [d+36], ecx: what the function left
+                // there.
+                c.extend([0x89, 0x15]);
+                c.extend(at(32));
+                c.extend([0x89, 0x0D]);
+                c.extend(at(36));
                 c.extend([0x8B, 0xE5, 0x5D, 0x5F, 0x5E, 0x5B, 0xC3]);
                 assert!(c.len() as u32 <= CODE);
                 unsafe { mem::write(code + k * CODE, &c) };
@@ -276,8 +378,34 @@ fn call_stub(cpu: &mut dyn Cpu, func: u32, eax: u32, r: Regs32, args: &[u32]) ->
         unsafe { p.add(i).write_unaligned(v) };
     }
     let r = cpu.call(code + depth * CODE, args);
+    LAST_EDX.set(unsafe { p.add(8).read_unaligned() });
+    LAST_ECX.set(unsafe { p.add(9).read_unaligned() });
     DEPTH.with(|d| d.set(depth));
     r
+}
+
+thread_local! {
+    static LAST_EDX: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    static LAST_ECX: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// [`call_regs_eax_edx`], with what the function left in ECX too: (EAX,
+/// ECX, EDX).
+pub fn call_regs_out(cpu: &mut dyn Cpu, func: u32, eax: u32, r: Regs32, args: &[u32]) -> (u32, u32, u32) {
+    let eax = call_stub(cpu, func, eax, r, args);
+    (eax, LAST_ECX.get(), LAST_EDX.get())
+}
+
+/// [`call_regs_eax`], with what the function left in EDX: (EAX, EDX).
+pub fn call_regs_eax_edx(cpu: &mut dyn Cpu, func: u32, eax: u32, r: Regs32, args: &[u32]) -> (u32, u32) {
+    let eax = call_stub(cpu, func, eax, r, args);
+    (eax, LAST_EDX.get())
+}
+
+/// [`call_regs`], with what the function left in EDX: (EAX, EDX).
+pub fn call_regs_edx(cpu: &mut dyn Cpu, func: u32, r: Regs32, args: &[u32]) -> (u32, u32) {
+    let eax = call_stub(cpu, func, 0, r, args);
+    (eax, LAST_EDX.get())
 }
 
 /// Calls a `thiscall` method of the guest's with no arguments (a stub that
@@ -321,7 +449,11 @@ pub fn call_regs_eax(cpu: &mut dyn Cpu, func: u32, eax: u32, r: Regs32, args: &[
 /// the guest's own.
 pub fn call_fast(cpu: &mut dyn Cpu, func: u32, ecx: u32, edx: u32, args: &[u32]) -> u32 {
     use std::cell::Cell;
-    const DEPTHS: u32 = 64;
+    // As deep as the data makes it: a tree of objects each deleting its
+    // children (a deleting destructor replaced, its destructor the
+    // guest's) goes past 60. About 1.7 KB of the host's stack a depth (8
+    // MB the main thread's): 2048 of them 3.4 MB.
+    const DEPTHS: u32 = 2048;
     thread_local! {
         /// The stubs' page, then their data's.
         static PAGES: Cell<(u32, u32)> = const { Cell::new((0, 0)) };
@@ -329,8 +461,8 @@ pub fn call_fast(cpu: &mut dyn Cpu, func: u32, ecx: u32, edx: u32, args: &[u32])
     }
     let (code, data) = PAGES.with(|p| {
         if p.get().0 == 0 {
-            let code = mem::map(0, 0x1000, true).expect("a page");
-            let data = mem::map(0, 0x1000, false).expect("a page");
+            let code = mem::map(0, DEPTHS * 32, true).expect("a page");
+            let data = mem::map(0, DEPTHS * 16, false).expect("a page");
             for d in 0..DEPTHS {
                 let at = data + d * 16;
                 let mut c = vec![0x8B, 0x0D];
